@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TinyBatch — Local Batch Image Compressor</title>
+    <meta
+      name="description"
+      content="Batch compress, resize, and convert images locally in your browser. No uploads, no file limits, no watermarks."
+    />
+    <meta property="og:title" content="TinyBatch — Local Batch Image Compressor" />
+    <meta
+      property="og:description"
+      content="Batch compress, resize, and convert images locally in your browser. No uploads, no file limits, no watermarks."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./style.css" />
+    <script
+      src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"
+      integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG"
+      crossorigin="anonymous"
+      defer
+    ></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-bar">
+        <a href="./" class="brand" aria-label="TinyBatch home">
+          <svg
+            class="brand-mark"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect x="3" y="3" width="18" height="18" rx="4" stroke="currentColor" stroke-width="1.75" />
+            <path d="M8 12h8M12 8v8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+            <path d="M6.5 6.5L9 9M17.5 17.5L15 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.5" />
+          </svg>
+          <span>TinyBatch</span>
+        </a>
+
+        <button
+          id="theme-toggle"
+          type="button"
+          class="theme-toggle"
+          aria-label="Switch to light mode"
+          title="Toggle color theme"
+        >
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <span id="theme-label">Light mode</span>
+        </button>
+      </header>
+
+      <main class="main-content">
+        <section class="intro-band" aria-labelledby="app-heading">
+          <div class="intro-copy">
+            <h1 id="app-heading">Local batch image compression</h1>
+            <p class="intro-lead">
+              Batch compress, resize, and convert images locally in your browser. No uploads, no file limits, no watermarks.
+            </p>
+          </div>
+          <div class="privacy-badge" role="note">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <span>Canvas re-encoding automatically strips EXIF &amp; GPS metadata</span>
+          </div>
+        </section>
+
+        <section
+          id="drop-zone"
+          class="drop-zone"
+          aria-label="Image batch input area"
+          tabindex="0"
+        >
+          <input
+            id="file-input"
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            multiple
+            hidden
+          />
+          <input
+            id="folder-input"
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            webkitdirectory
+            multiple
+            hidden
+          />
+
+          <div class="drop-zone-inner">
+            <svg class="drop-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <div class="drop-copy">
+              <p class="drop-title">Drop images or folders here</p>
+              <p class="drop-meta">JPG, PNG, WebP <span aria-hidden="true">·</span> Unlimited batch size <span aria-hidden="true">·</span> or paste with Ctrl+V</p>
+            </div>
+            <div class="drop-actions">
+              <button id="select-files-btn" type="button" class="btn btn-primary">
+                Select images
+              </button>
+              <button id="select-folder-btn" type="button" class="btn btn-secondary">
+                Select folder
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="controls-bar" aria-label="Global compression settings">
+          <div class="control-group control-compression">
+            <div class="control-header">
+              <span id="mode-label" class="control-label">Compression</span>
+              <div class="mode-switch" role="radiogroup" aria-labelledby="mode-label">
+                <button
+                  id="mode-quality-btn"
+                  type="button"
+                  class="mode-btn"
+                  role="radio"
+                  aria-checked="true"
+                  data-mode="quality"
+                >
+                  Quality
+                </button>
+                <button
+                  id="mode-size-btn"
+                  type="button"
+                  class="mode-btn"
+                  role="radio"
+                  aria-checked="false"
+                  data-mode="size"
+                >
+                  Exact Size
+                </button>
+              </div>
+            </div>
+
+            <div id="quality-mode-panel" class="mode-panel">
+              <div class="quality-row">
+                <input
+                  id="quality-slider"
+                  type="range"
+                  min="1"
+                  max="100"
+                  step="1"
+                  value="80"
+                  aria-label="Compression quality percentage"
+                />
+                <output id="quality-value" for="quality-slider" class="mono-value quality-readout">80%</output>
+              </div>
+              <p id="quality-hint" class="control-hint">Applies to JPEG and WebP encoding</p>
+            </div>
+
+            <div id="size-mode-panel" class="mode-panel" hidden>
+              <div class="target-size-row">
+                <label class="dim-field target-kb-field">
+                  <span class="dim-prefix">Max</span>
+                  <input
+                    id="target-size-kb"
+                    type="number"
+                    min="1"
+                    max="51200"
+                    step="1"
+                    inputmode="numeric"
+                    value="200"
+                    aria-label="Target maximum file size in kilobytes"
+                  />
+                  <span class="dim-unit">KB</span>
+                </label>
+                <div class="preset-group" role="group" aria-label="Target size presets">
+                  <button type="button" class="preset-btn" data-kb="100">100 KB</button>
+                  <button type="button" class="preset-btn" data-kb="250">250 KB</button>
+                  <button type="button" class="preset-btn" data-kb="500">500 KB</button>
+                  <button type="button" class="preset-btn" data-kb="1024">1 MB</button>
+                </div>
+              </div>
+              <p id="size-hint" class="control-hint">Finds highest quality under limit; downscales if needed</p>
+            </div>
+          </div>
+
+          <div class="control-divider" aria-hidden="true"></div>
+
+          <div class="control-group control-format">
+            <span id="format-label" class="control-label">Output format</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="format-label">
+              <button type="button" class="seg-btn" role="radio" aria-checked="true" data-format="original">
+                Keep Original
+              </button>
+              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-format="image/webp">
+                WebP
+              </button>
+              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-format="image/jpeg">
+                JPEG
+              </button>
+              <button type="button" class="seg-btn" role="radio" aria-checked="false" data-format="image/png">
+                PNG
+              </button>
+            </div>
+            <p class="control-hint">PNG output is lossless; JPEG fills transparency with white</p>
+          </div>
+
+          <div class="control-divider" aria-hidden="true"></div>
+
+          <div class="control-group control-resize">
+            <span class="control-label">Max dimensions</span>
+            <div class="dim-inputs">
+              <label class="dim-field">
+                <span class="dim-prefix">W</span>
+                <input
+                  id="max-width"
+                  type="number"
+                  min="1"
+                  max="16384"
+                  step="1"
+                  inputmode="numeric"
+                  placeholder="Auto"
+                  aria-label="Maximum width in pixels"
+                />
+                <span class="dim-unit">px</span>
+              </label>
+              <span class="dim-times" aria-hidden="true">×</span>
+              <label class="dim-field">
+                <span class="dim-prefix">H</span>
+                <input
+                  id="max-height"
+                  type="number"
+                  min="1"
+                  max="16384"
+                  step="1"
+                  inputmode="numeric"
+                  placeholder="Auto"
+                  aria-label="Maximum height in pixels"
+                />
+                <span class="dim-unit">px</span>
+              </label>
+            </div>
+            <p class="control-hint">Preserves aspect ratio; never upscales</p>
+          </div>
+        </section>
+
+        <div id="notice-banner" class="notice-banner" role="status" aria-live="polite" hidden></div>
+
+        <section id="queue-section" class="queue-section" aria-label="Image processing queue">
+          <div id="queue-empty" class="queue-empty">
+            <p class="queue-empty-title">Queue is empty</p>
+            <p class="queue-empty-sub">
+              Add one or more JPG, PNG, or WebP files above to inspect sizes, adjust settings, and download compressed results.
+            </p>
+          </div>
+
+          <div id="queue-toolbar" class="queue-toolbar" hidden>
+            <div class="queue-summary" aria-live="polite">
+              <span id="summary-count" class="mono-value">0 files</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span id="summary-sizes" class="mono-value">0 B → 0 B</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span id="summary-saved" class="mono-value summary-saved">0% saved</span>
+              <span id="summary-progress" class="summary-progress" hidden></span>
+            </div>
+
+            <div class="queue-actions">
+              <div class="view-toggle" role="group" aria-label="Queue layout">
+                <button
+                  id="view-list-btn"
+                  type="button"
+                  class="icon-btn is-active"
+                  aria-label="List view"
+                  aria-pressed="true"
+                  title="List view"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="8" y1="6" x2="21" y2="6" />
+                    <line x1="8" y1="12" x2="21" y2="12" />
+                    <line x1="8" y1="18" x2="21" y2="18" />
+                    <line x1="3" y1="6" x2="3.01" y2="6" />
+                    <line x1="3" y1="12" x2="3.01" y2="12" />
+                    <line x1="3" y1="18" x2="3.01" y2="18" />
+                  </svg>
+                </button>
+                <button
+                  id="view-grid-btn"
+                  type="button"
+                  class="icon-btn"
+                  aria-label="Grid view"
+                  aria-pressed="false"
+                  title="Grid view"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="7" height="7" rx="1" />
+                    <rect x="14" y="3" width="7" height="7" rx="1" />
+                    <rect x="14" y="14" width="7" height="7" rx="1" />
+                    <rect x="3" y="14" width="7" height="7" rx="1" />
+                  </svg>
+                </button>
+              </div>
+
+              <button id="clear-all-btn" type="button" class="btn btn-secondary btn-sm">
+                Clear All
+              </button>
+              <button id="download-zip-btn" type="button" class="btn btn-primary btn-sm">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span>Download All as ZIP</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="queue-list" class="queue-list view-list" data-testid="queue-list" hidden></div>
+        </section>
+      </main>
+
+      <footer class="site-footer">
+        <p>
+          All processing happens locally on your device. Zero data leaves your browser.
+          <span class="footer-sep" aria-hidden="true">·</span>
+          <a
+            href="https://github.com/"
+            class="footer-link"
+            target="_blank"
+            rel="noopener noreferrer"
+          >View Source on GitHub</a>
+        </p>
+      </footer>
+    </div>
+
+    <div
+      id="compare-modal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="compare-title"
+      hidden
+    >
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <h2 id="compare-title" class="modal-title">Image comparison</h2>
+          </div>
+
+          <div class="modal-controls">
+            <div class="mode-switch" role="radiogroup" aria-label="Comparison zoom level">
+              <button
+                id="zoom-fit-btn"
+                type="button"
+                class="mode-btn"
+                role="radio"
+                aria-checked="true"
+              >
+                Fit to Screen
+              </button>
+              <button
+                id="zoom-actual-btn"
+                type="button"
+                class="mode-btn"
+                role="radio"
+                aria-checked="false"
+              >
+                100% Actual Size
+              </button>
+            </div>
+
+            <button
+              id="compare-close-btn"
+              type="button"
+              class="modal-close"
+              aria-label="Close comparison"
+              title="Close (Esc)"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="compare-stage" class="compare-stage is-fit">
+          <div id="compare-frame" class="compare-frame" style="--split: 50%;">
+            <img
+              id="compare-after-img"
+              class="compare-img compare-after"
+              alt="Compressed image preview"
+              draggable="false"
+            />
+            <div class="compare-before-layer">
+              <img
+                id="compare-before-img"
+                class="compare-img compare-before"
+                alt="Original image preview"
+                draggable="false"
+              />
+            </div>
+
+            <span class="compare-tag compare-tag-left" aria-hidden="true">Original</span>
+            <span class="compare-tag compare-tag-right" aria-hidden="true">Compressed</span>
+
+            <div
+              id="compare-handle"
+              class="compare-handle"
+              role="slider"
+              tabindex="0"
+              aria-label="Before and after split position"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="50"
+            >
+              <div class="compare-handle-line"></div>
+              <div class="compare-handle-knob" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 3 12 9 6" />
+                  <polyline points="15 6 21 12 15 18" />
+                </svg>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-meta">
+          <div class="meta-side">
+            <span class="meta-label">Original</span>
+            <span id="compare-orig-meta" class="mono-value meta-detail">—</span>
+          </div>
+          <div id="compare-delta" class="mono-value meta-delta">—</div>
+          <div class="meta-side meta-side-right">
+            <span class="meta-label">Compressed</span>
+            <span id="compare-new-meta" class="mono-value meta-detail">—</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

@@ -89,18 +89,21 @@
         >
           <input
             id="file-input"
+            class="visually-hidden-input"
             type="file"
             accept="image/jpeg,image/png,image/webp"
             multiple
-            hidden
+            tabindex="-1"
+            aria-hidden="true"
           />
           <input
             id="folder-input"
+            class="visually-hidden-input"
             type="file"
-            accept="image/jpeg,image/png,image/webp"
             webkitdirectory
             multiple
-            hidden
+            tabindex="-1"
+            aria-hidden="true"
           />
 
           <div class="drop-zone-inner">
@@ -263,7 +266,19 @@
               <button type="button" class="preset-btn" data-dim="512">512px</button>
               <button id="clear-dims-btn" type="button" class="preset-btn preset-clear">Clear</button>
             </div>
-            <p class="control-hint">Preserves aspect ratio; never upscales</p>
+            <div id="resize-mode-row" class="resize-mode-row" data-enabled="false">
+              <div class="mode-switch resize-mode-switch" role="radiogroup" aria-label="Resize mode">
+                <button type="button" class="mode-btn" role="radio" aria-checked="true" data-resize-mode="fit" disabled>Fit</button>
+                <button type="button" class="mode-btn" role="radio" aria-checked="false" data-resize-mode="crop" disabled>Crop</button>
+                <button type="button" class="mode-btn" role="radio" aria-checked="false" data-resize-mode="pad" disabled>Pad</button>
+              </div>
+              <div id="pad-fill-group" class="pad-fill-group" role="radiogroup" aria-label="Pad background fill" hidden>
+                <button type="button" class="pad-swatch" role="radio" aria-checked="true" data-pad-fill="white" title="White fill" aria-label="White background"></button>
+                <button type="button" class="pad-swatch pad-swatch-transparent" role="radio" aria-checked="false" data-pad-fill="transparent" title="Transparent fill (white for JPEG)" aria-label="Transparent background"></button>
+                <button type="button" class="pad-swatch pad-swatch-black" role="radio" aria-checked="false" data-pad-fill="black" title="Black fill" aria-label="Black background"></button>
+              </div>
+            </div>
+            <p id="resize-hint" class="control-hint">Preserves aspect ratio; never upscales</p>
           </div>
         </section>
 
@@ -323,6 +338,19 @@
                 </button>
               </div>
 
+              <button
+                id="naming-toggle-btn"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-expanded="false"
+                aria-controls="naming-bar"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                </svg>
+                <span>Naming</span>
+              </button>
               <button id="clear-all-btn" type="button" class="btn btn-secondary btn-sm">
                 Clear All
               </button>
@@ -335,6 +363,34 @@
                 <span>Download All as ZIP</span>
               </button>
             </div>
+          </div>
+
+          <div id="naming-bar" class="naming-bar" hidden>
+            <div class="naming-row">
+              <label class="dim-field naming-input-field">
+                <span class="dim-prefix">Pattern</span>
+                <input
+                  id="filename-pattern-input"
+                  type="text"
+                  value="{name}"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Batch output filename pattern"
+                />
+              </label>
+              <div class="naming-tokens" role="group" aria-label="Insert filename token">
+                <button type="button" class="preset-btn token-btn" data-token="{name}">{name}</button>
+                <button type="button" class="preset-btn token-btn" data-token="{n}">{n}</button>
+                <button type="button" class="preset-btn token-btn" data-token="{w}x{h}">{w}x{h}</button>
+              </div>
+              <div class="naming-presets" role="group" aria-label="Filename presets">
+                <button type="button" class="preset-btn" data-pattern="{name}">Original</button>
+                <button type="button" class="preset-btn" data-pattern="{name}-min">{name}-min</button>
+                <button type="button" class="preset-btn" data-pattern="{name}-{w}x{h}">{name}-{w}x{h}</button>
+                <button type="button" class="preset-btn" data-pattern="asset-{n}">asset-{n}</button>
+              </div>
+            </div>
+            <p id="naming-preview" class="naming-preview mono-value">photo.jpg → photo.jpg</p>
           </div>
 
           <div id="queue-list" class="queue-list view-list" data-testid="queue-list" hidden></div>
@@ -377,6 +433,24 @@
           </div>
 
           <div class="modal-controls">
+            <div class="modal-step-group" role="group" aria-label="Step through queue images">
+              <button
+                id="compare-prev-btn"
+                type="button"
+                class="modal-step-btn"
+                aria-label="Previous image"
+                title="Previous image ([ or PageUp)"
+              >← Prev</button>
+              <span id="compare-index" class="mono-value modal-index">1 / 1</span>
+              <button
+                id="compare-next-btn"
+                type="button"
+                class="modal-step-btn"
+                aria-label="Next image"
+                title="Next image (] or PageDown)"
+              >Next →</button>
+            </div>
+
             <div class="mode-switch" role="radiogroup" aria-label="Comparison zoom level">
               <button
                 id="zoom-fit-btn"
@@ -469,6 +543,8 @@
         </div>
       </div>
     </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
     <script type="module" src="./app.js"></script>
   </body>

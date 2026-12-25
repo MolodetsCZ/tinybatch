@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'tinybatch-v4.0.1';
+const CACHE_VERSION = 'tinybatch-v5.0.1';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -38,7 +38,7 @@ self.addEventListener('install', (event) => {
             const req = new Request(assetUrl, { headers, cache: 'reload' });
             const res = await fetch(req);
             if (!res || !res.ok) return;
-            // Skip caching Vite dev CSS-as-JS transforms so stylesheets stay valid
+            // Skip caching non-CSS responses when precaching stylesheets
             const ct = (res.headers.get('content-type') || '').toLowerCase();
             if (assetUrl.endsWith('.css') && !ct.includes('text/css')) return;
             await cache.put(assetUrl, res);

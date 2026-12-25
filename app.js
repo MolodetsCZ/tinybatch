@@ -35,9 +35,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
   format: 'original',
   maxWidth: null,
   maxHeight: null,
+  resizeMode: 'fit',
+  padFill: 'white',
+  filenamePattern: '{name}',
 });
 
 const ALLOWED_FORMATS = new Set(['original', 'image/webp', 'image/jpeg', 'image/png']);
+const ALLOWED_RESIZE_MODES = new Set(['fit', 'crop', 'pad']);
+const ALLOWED_PAD_FILLS = new Set(['white', 'transparent', 'black']);
 
 /**
  * Sanitize a relative file path from webkitRelativePath or entry.fullPath.
@@ -88,7 +93,24 @@ export function normalizeStoredSettings(raw) {
   const format = ALLOWED_FORMATS.has(src.format) ? src.format : DEFAULT_SETTINGS.format;
   const maxWidth = parseDimensionLimit(src.maxWidth);
   const maxHeight = parseDimensionLimit(src.maxHeight);
-  return { mode, quality, targetKB, format, maxWidth, maxHeight };
+  const resizeMode = ALLOWED_RESIZE_MODES.has(src.resizeMode)
+    ? src.resizeMode
+    : DEFAULT_SETTINGS.resizeMode;
+  const padFill = ALLOWED_PAD_FILLS.has(src.padFill) ? src.padFill : DEFAULT_SETTINGS.padFill;
+  const rawPattern =
+    typeof src.filenamePattern === 'string' ? src.filenamePattern.trim().slice(0, 120) : '';
+  const filenamePattern = rawPattern || DEFAULT_SETTINGS.filenamePattern;
+  return {
+    mode,
+    quality,
+    targetKB,
+    format,
+    maxWidth,
+    maxHeight,
+    resizeMode,
+    padFill,
+    filenamePattern,
+  };
 }
 
 /**
@@ -102,7 +124,11 @@ export function settingsDifferFromDefaults(settings) {
     settings.targetKB !== DEFAULT_SETTINGS.targetKB ||
     settings.format !== DEFAULT_SETTINGS.format ||
     settings.maxWidth !== DEFAULT_SETTINGS.maxWidth ||
-    settings.maxHeight !== DEFAULT_SETTINGS.maxHeight
+    settings.maxHeight !== DEFAULT_SETTINGS.maxHeight ||
+    settings.resizeMode !== DEFAULT_SETTINGS.resizeMode ||
+    settings.padFill !== DEFAULT_SETTINGS.padFill ||
+    (settings.filenamePattern || DEFAULT_SETTINGS.filenamePattern) !==
+      DEFAULT_SETTINGS.filenamePattern
   );
 }
 
@@ -190,19 +216,158 @@ export function computeTargetDimensions(srcWidth, srcHeight, maxWidth, maxHeight
 }
 
 /**
- * Build output filename matching the chosen MIME type (or original name if kept).
+ * Compute Canvas source/destination rectangles for Fit, Crop, or Pad resize modes.
+ * Crop and Pad activate only when both maxWidth and maxHeight are specified.
  */
-export function buildOutputFilename(originalName, outputMime, originalMime, keptOriginal) {
-  if (keptOriginal && outputMime === originalMime) {
-    return originalName;
+export function computeResizeLayout(
+  srcWidth,
+  srcHeight,
+  maxWidth,
+  maxHeight,
+  resizeMode = 'fit'
+) {
+  const safeW = Math.max(1, Math.round(srcWidth));
+  const safeH = Math.max(1, Math.round(srcHeight));
+  const limitW = parseDimensionLimit(maxWidth);
+  const limitH = parseDimensionLimit(maxHeight);
+  const mode = ALLOWED_RESIZE_MODES.has(resizeMode) ? resizeMode : 'fit';
+
+  if (limitW !== null && limitH !== null && mode === 'crop') {
+    const srcRatio = safeW / safeH;
+    const targetRatio = limitW / limitH;
+    let sx = 0;
+    let sy = 0;
+    let sw = safeW;
+    let sh = safeH;
+
+    if (srcRatio > targetRatio) {
+      sw = Math.max(1, Math.min(safeW, Math.round(safeH * targetRatio)));
+      sx = Math.round((safeW - sw) / 2);
+    } else if (srcRatio < targetRatio) {
+      sh = Math.max(1, Math.min(safeH, Math.round(safeW / targetRatio)));
+      sy = Math.round((safeH - sh) / 2);
+    }
+
+    const resized =
+      limitW !== safeW ||
+      limitH !== safeH ||
+      sx !== 0 ||
+      sy !== 0 ||
+      sw !== safeW ||
+      sh !== safeH;
+
+    return {
+      width: limitW,
+      height: limitH,
+      sx,
+      sy,
+      sw,
+      sh,
+      dx: 0,
+      dy: 0,
+      dw: limitW,
+      dh: limitH,
+      resized,
+      exactBounds: true,
+    };
   }
-  const lastDot = originalName.lastIndexOf('.');
-  const baseName = lastDot > 0 ? originalName.slice(0, lastDot) : originalName;
+
+  if (limitW !== null && limitH !== null && mode === 'pad') {
+    const scale = Math.min(1, limitW / safeW, limitH / safeH);
+    const dw = Math.max(1, Math.round(safeW * scale));
+    const dh = Math.max(1, Math.round(safeH * scale));
+    const dx = Math.round((limitW - dw) / 2);
+    const dy = Math.round((limitH - dh) / 2);
+    const resized = limitW !== safeW || limitH !== safeH || dx !== 0 || dy !== 0;
+
+    return {
+      width: limitW,
+      height: limitH,
+      sx: 0,
+      sy: 0,
+      sw: safeW,
+      sh: safeH,
+      dx,
+      dy,
+      dw,
+      dh,
+      resized,
+      exactBounds: true,
+    };
+  }
+
+  const fit = computeTargetDimensions(safeW, safeH, limitW, limitH);
+  return {
+    width: fit.width,
+    height: fit.height,
+    sx: 0,
+    sy: 0,
+    sw: safeW,
+    sh: safeH,
+    dx: 0,
+    dy: 0,
+    dw: fit.width,
+    dh: fit.height,
+    resized: fit.resized,
+    exactBounds: false,
+  };
+}
+
+/**
+ * Strip characters that are invalid in cross-platform filenames and ZIP entries.
+ */
+function sanitizeFilenameStem(rawStem) {
+  return String(rawStem || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+}
+
+/**
+ * Build output filename matching the chosen MIME type and optional naming pattern.
+ * Supported tokens: {name}, {n} (zero-padded index), {w}x{h}.
+ */
+export function buildOutputFilename(
+  originalName,
+  outputMime,
+  originalMime,
+  keptOriginal,
+  options = {}
+) {
+  const safeOriginal = typeof originalName === 'string' && originalName ? originalName : 'image';
+  const lastDot = safeOriginal.lastIndexOf('.');
+  const baseName = lastDot > 0 ? safeOriginal.slice(0, lastDot) : safeOriginal;
   const targetExt = MIME_TO_EXT[outputMime] || 'jpg';
-  if (outputMime === originalMime && lastDot > 0) {
-    return originalName;
+  const rawPattern =
+    options && typeof options.pattern === 'string' ? options.pattern.trim() : '';
+
+  if (!rawPattern || rawPattern === '{name}') {
+    if (keptOriginal && outputMime === originalMime) {
+      return safeOriginal;
+    }
+    if (outputMime === originalMime && lastDot > 0) {
+      return safeOriginal;
+    }
+    return `${baseName}.${targetExt}`;
   }
-  return `${baseName}.${targetExt}`;
+
+  const total = Math.max(1, Math.floor(Number(options.total) || 1));
+  const index = Math.max(1, Math.floor(Number(options.index) || 1));
+  const digits = Math.max(2, String(total).length);
+  const seq = String(index).padStart(digits, '0');
+  const width = Number(options.width) || 0;
+  const height = Number(options.height) || 0;
+  const dims = width > 0 && height > 0 ? `${Math.round(width)}x${Math.round(height)}` : '';
+
+  const expanded = rawPattern
+    .replace(/\{name\}/g, () => baseName)
+    .replace(/\{n\}/g, () => seq)
+    .replace(/\{w\}x\{h\}/gi, () => dims);
+
+  const cleaned = sanitizeFilenameStem(expanded) || sanitizeFilenameStem(baseName) || 'image';
+  const finalExt =
+    outputMime === originalMime && lastDot > 0 ? safeOriginal.slice(lastDot + 1) : targetExt;
+  return `${cleaned}.${finalExt}`;
 }
 
 /**
@@ -573,6 +738,30 @@ async function readFilesFromDataTransfer(dataTransfer) {
   return collected;
 }
 
+/**
+ * Recursively collect files and sanitized relative subfolder paths from a
+ * FileSystemDirectoryHandle returned by window.showDirectoryPicker().
+ */
+export async function readFilesFromDirectoryHandle(dirHandle, parentPath = '') {
+  const collected = [];
+  if (!dirHandle || typeof dirHandle.values !== 'function') {
+    return collected;
+  }
+  for await (const entry of dirHandle.values()) {
+    const relativePath = sanitizeRelativePath(
+      parentPath ? `${parentPath}/${entry.name}` : entry.name
+    );
+    if (entry.kind === 'file' && typeof entry.getFile === 'function') {
+      const file = await entry.getFile();
+      collected.push({ file, relativePath });
+    } else if (entry.kind === 'directory') {
+      const nested = await readFilesFromDirectoryHandle(entry, relativePath);
+      collected.push(...nested);
+    }
+  }
+  return collected;
+}
+
 function triggerBlobDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -593,6 +782,9 @@ function initApp() {
     format: 'original',
     maxWidth: null,
     maxHeight: null,
+    resizeMode: 'fit',
+    padFill: 'white',
+    filenamePattern: '{name}',
     view: 'list',
     processingGen: 0,
     nextId: 1,
@@ -600,6 +792,7 @@ function initApp() {
     isZipping: false,
     resizeTimer: null,
     sizeTimer: null,
+    toastTimer: null,
     compareItemId: null,
     compareZoom: 'fit',
     compareSplit: 50,
@@ -630,10 +823,21 @@ function initApp() {
   const maxHeightInput = document.getElementById('max-height');
   const dimPresetButtons = Array.from(document.querySelectorAll('.preset-btn[data-dim]'));
   const clearDimsBtn = document.getElementById('clear-dims-btn');
+  const resizeModeRow = document.getElementById('resize-mode-row');
+  const resizeModeButtons = Array.from(document.querySelectorAll('.mode-btn[data-resize-mode]'));
+  const padFillGroup = document.getElementById('pad-fill-group');
+  const padFillButtons = Array.from(document.querySelectorAll('.pad-swatch[data-pad-fill]'));
+  const resizeHint = document.getElementById('resize-hint');
   const resetDefaultsBtn = document.getElementById('reset-defaults-btn');
   const noticeBanner = document.getElementById('notice-banner');
   const queueEmpty = document.getElementById('queue-empty');
   const queueToolbar = document.getElementById('queue-toolbar');
+  const namingToggleBtn = document.getElementById('naming-toggle-btn');
+  const namingBar = document.getElementById('naming-bar');
+  const filenamePatternInput = document.getElementById('filename-pattern-input');
+  const tokenButtons = Array.from(document.querySelectorAll('.token-btn[data-token]'));
+  const namingPresetButtons = Array.from(document.querySelectorAll('.preset-btn[data-pattern]'));
+  const namingPreview = document.getElementById('naming-preview');
   const queueList = document.getElementById('queue-list');
   const summaryCount = document.getElementById('summary-count');
   const summarySizes = document.getElementById('summary-sizes');
@@ -645,6 +849,9 @@ function initApp() {
   const downloadZipBtn = document.getElementById('download-zip-btn');
   const compareModal = document.getElementById('compare-modal');
   const compareTitle = document.getElementById('compare-title');
+  const comparePrevBtn = document.getElementById('compare-prev-btn');
+  const compareNextBtn = document.getElementById('compare-next-btn');
+  const compareIndex = document.getElementById('compare-index');
   const compareStage = document.getElementById('compare-stage');
   const compareFrame = document.getElementById('compare-frame');
   const compareBeforeImg = document.getElementById('compare-before-img');
@@ -658,6 +865,7 @@ function initApp() {
   const compareCloseBtn = document.getElementById('compare-close-btn');
   const installSep = document.getElementById('install-sep');
   const installAppBtn = document.getElementById('install-app-btn');
+  const toastEl = document.getElementById('toast');
 
   // Theme setup
   function applyTheme(theme) {
@@ -734,6 +942,16 @@ function initApp() {
     noticeBanner.hidden = false;
   }
 
+  function showToast(message, durationMs = 2600) {
+    if (!toastEl || !message) return;
+    clearTimeout(state.toastTimer);
+    toastEl.textContent = message;
+    toastEl.hidden = false;
+    state.toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, durationMs);
+  }
+
   function revokeItemUrls(item) {
     if (item.thumbUrl) {
       URL.revokeObjectURL(item.thumbUrl);
@@ -750,6 +968,8 @@ function initApp() {
     if (total === 0) {
       queueEmpty.hidden = false;
       queueToolbar.hidden = true;
+      if (namingBar) namingBar.hidden = true;
+      if (namingToggleBtn) namingToggleBtn.setAttribute('aria-expanded', 'false');
       queueList.hidden = true;
       return;
     }
@@ -997,7 +1217,9 @@ function initApp() {
     downloadBtn.type = 'button';
     downloadBtn.className = 'row-download';
     downloadBtn.disabled = item.status !== 'done' || !item.outputBlob;
-    downloadBtn.setAttribute('aria-label', `Download ${item.outputName || item.originalName}`);
+    const downloadName = item.outputName || item.originalName;
+    downloadBtn.setAttribute('aria-label', `Download ${downloadName}`);
+    downloadBtn.title = `Download as ${downloadName}`;
     downloadBtn.appendChild(createDownloadIcon());
     const dlText = document.createElement('span');
     dlText.textContent = 'Download';
@@ -1061,6 +1283,7 @@ function initApp() {
     revokeItemUrls(removed);
     const el = queueList.querySelector(`[data-id="${id}"]`);
     if (el) el.remove();
+    refreshOutputNames();
     updateSummary();
     if (state.items.length === 0) {
       showNotice('');
@@ -1086,6 +1309,35 @@ function initApp() {
     compareHandle.setAttribute('aria-valuenow', String(Math.round(clamped)));
   }
 
+  function getReadyCompareItems() {
+    return state.items.filter((item) => item.status === 'done' && item.outputUrl);
+  }
+
+  function syncCompareNav(itemId) {
+    const ready = getReadyCompareItems();
+    const idx = ready.findIndex((i) => i.id === itemId);
+    if (compareIndex) {
+      compareIndex.textContent = ready.length > 0 && idx !== -1 ? `${idx + 1} / ${ready.length}` : '0 / 0';
+    }
+    if (comparePrevBtn) {
+      comparePrevBtn.disabled = idx <= 0;
+    }
+    if (compareNextBtn) {
+      compareNextBtn.disabled = idx === -1 || idx >= ready.length - 1;
+    }
+  }
+
+  function stepCompareModal(delta) {
+    if (compareModal.hidden || state.compareItemId === null) return;
+    const ready = getReadyCompareItems();
+    const idx = ready.findIndex((i) => i.id === state.compareItemId);
+    if (idx === -1) return;
+    const nextItem = ready[idx + delta];
+    if (!nextItem) return;
+    state.compareItemId = nextItem.id;
+    populateCompareModal(nextItem);
+  }
+
   function syncCompareZoomUI(item) {
     const isActual = state.compareZoom === 'actual';
     compareStage.classList.toggle('is-actual', isActual);
@@ -1093,10 +1345,18 @@ function initApp() {
     zoomFitBtn.setAttribute('aria-checked', String(!isActual));
     zoomActualBtn.setAttribute('aria-checked', String(isActual));
 
+    const itemMode = item && item.resizeMode ? item.resizeMode : 'fit';
+    compareFrame.dataset.resizeMode = itemMode;
+
     if (isActual && item && item.srcWidth && item.srcHeight) {
-      // Align compressed preview to original pixel dimensions for 1:1 artifact inspection
-      compareAfterImg.style.width = `${item.srcWidth}px`;
-      compareAfterImg.style.height = `${item.srcHeight}px`;
+      if (itemMode !== 'fit' && item.targetWidth && item.targetHeight) {
+        compareAfterImg.style.width = `${item.targetWidth}px`;
+        compareAfterImg.style.height = `${item.targetHeight}px`;
+      } else {
+        // Align compressed preview to original pixel dimensions for 1:1 artifact inspection
+        compareAfterImg.style.width = `${item.srcWidth}px`;
+        compareAfterImg.style.height = `${item.srcHeight}px`;
+      }
     } else {
       compareAfterImg.style.width = '';
       compareAfterImg.style.height = '';
@@ -1136,6 +1396,7 @@ function initApp() {
       compareDelta.classList.add('is-neutral');
     }
 
+    syncCompareNav(item.id);
     syncCompareZoomUI(item);
   }
 
@@ -1160,6 +1421,7 @@ function initApp() {
     compareAfterImg.removeAttribute('src');
     compareAfterImg.style.width = '';
     compareAfterImg.style.height = '';
+    compareFrame.dataset.resizeMode = 'fit';
     state.compareItemId = null;
     if (state.lastCompareTrigger && typeof state.lastCompareTrigger.focus === 'function') {
       state.lastCompareTrigger.focus();
@@ -1167,21 +1429,39 @@ function initApp() {
     state.lastCompareTrigger = null;
   }
 
-  function drawSourceToCanvas(source, width, height, outputMime) {
+  function drawSourceToCanvas(source, layout, outputMime, padFill = 'white', usePadFill = false) {
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = layout.width;
+    canvas.height = layout.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
       throw new Error('Canvas 2D context unavailable');
     }
     if (outputMime === 'image/jpeg') {
       ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
+      ctx.fillRect(0, 0, layout.width, layout.height);
+    } else if (usePadFill) {
+      if (padFill === 'white') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, layout.width, layout.height);
+      } else if (padFill === 'black') {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, layout.width, layout.height);
+      }
     }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(source, 0, 0, width, height);
+    ctx.drawImage(
+      source,
+      layout.sx,
+      layout.sy,
+      layout.sw,
+      layout.sh,
+      layout.dx,
+      layout.dy,
+      layout.dw,
+      layout.dh
+    );
     return canvas;
   }
 
@@ -1202,12 +1482,16 @@ function initApp() {
         item.srcHeight = decoded.height;
       }
 
-      const initialDims = computeTargetDimensions(
+      const effectiveMode =
+        state.maxWidth !== null && state.maxHeight !== null ? state.resizeMode : 'fit';
+      const initialLayout = computeResizeLayout(
         decoded.width,
         decoded.height,
         state.maxWidth,
-        state.maxHeight
+        state.maxHeight,
+        effectiveMode
       );
+      const usePadFill = initialLayout.exactBounds && effectiveMode === 'pad';
 
       let outputMime;
       let convertedForSizeLimit = false;
@@ -1216,13 +1500,13 @@ function initApp() {
       let keptOriginal = false;
       let underLimit = false;
       let limitExceeded = false;
-      let targetWidth = initialDims.width;
-      let targetHeight = initialDims.height;
+      let targetWidth = initialLayout.width;
+      let targetHeight = initialLayout.height;
       let finalBlob = null;
 
       if (isExactSizeMode) {
         const desiredMime = resolveOutputMime(item.inputMime, state.format);
-        const dimensionsUnchanged = !initialDims.resized;
+        const dimensionsUnchanged = !initialLayout.resized && !initialLayout.exactBounds;
         const formatUnchanged = desiredMime === item.inputMime;
 
         // Already under limit check (keeps original untouched, including PNG already under KB limit)
@@ -1238,8 +1522,8 @@ function initApp() {
           outputMime = resolved.outputMime;
           convertedForSizeLimit = resolved.convertedForSizeLimit && item.inputMime === 'image/png';
 
-          let currentW = initialDims.width;
-          let currentH = initialDims.height;
+          let currentW = initialLayout.width;
+          let currentH = initialLayout.height;
           let attempts = 0;
           const maxDownscaleSteps = 12;
 
@@ -1248,7 +1532,20 @@ function initApp() {
               decoded.cleanup();
               return;
             }
-            const canvas = drawSourceToCanvas(decoded.source, currentW, currentH, outputMime);
+            const stepLayout = computeResizeLayout(
+              decoded.width,
+              decoded.height,
+              currentW,
+              currentH,
+              effectiveMode
+            );
+            const canvas = drawSourceToCanvas(
+              decoded.source,
+              stepLayout,
+              outputMime,
+              state.padFill,
+              usePadFill
+            );
             const searchResult = await searchQualityForTargetSize({
               targetBytes,
               encodeAtQuality: (q) => canvasToBlobAsync(canvas, outputMime, q),
@@ -1265,8 +1562,8 @@ function initApp() {
 
             finalBlob = searchResult.blob;
             achievedQuality = Math.round(searchResult.quality * 100);
-            targetWidth = currentW;
-            targetHeight = currentH;
+            targetWidth = stepLayout.width;
+            targetHeight = stepLayout.height;
 
             if (searchResult.fitted) {
               break;
@@ -1289,7 +1586,13 @@ function initApp() {
       } else {
         outputMime = resolveOutputMime(item.inputMime, state.format);
         const qualityRatio = Math.max(0.01, Math.min(1, state.quality / 100));
-        const canvas = drawSourceToCanvas(decoded.source, targetWidth, targetHeight, outputMime);
+        const canvas = drawSourceToCanvas(
+          decoded.source,
+          initialLayout,
+          outputMime,
+          state.padFill,
+          usePadFill
+        );
         decoded.cleanup();
         decoded = null;
 
@@ -1298,26 +1601,36 @@ function initApp() {
           return;
         }
 
-        const evaluation = evaluateCompressionResult({
-          originalSize: item.originalSize,
-          encodedSize: encodedBlob.size,
-          inputMime: item.inputMime,
-          outputMime,
-          srcWidth: item.srcWidth || targetWidth,
-          srcHeight: item.srcHeight || targetHeight,
-          targetWidth,
-          targetHeight,
-        });
+        const evaluation = initialLayout.exactBounds
+          ? { keepOriginal: false, finalSize: encodedBlob.size }
+          : evaluateCompressionResult({
+              originalSize: item.originalSize,
+              encodedSize: encodedBlob.size,
+              inputMime: item.inputMime,
+              outputMime,
+              srcWidth: item.srcWidth || targetWidth,
+              srcHeight: item.srcHeight || targetHeight,
+              targetWidth,
+              targetHeight,
+            });
 
         finalBlob = evaluation.keepOriginal ? item.file : encodedBlob;
         keptOriginal = evaluation.keepOriginal;
       }
 
+      const itemIndex = Math.max(1, state.items.indexOf(item) + 1);
       const finalName = buildOutputFilename(
         item.originalName,
         outputMime,
         item.inputMime,
-        keptOriginal
+        keptOriginal,
+        {
+          pattern: state.filenamePattern,
+          index: itemIndex,
+          total: state.items.length,
+          width: targetWidth,
+          height: targetHeight,
+        }
       );
 
       if (item.outputUrl) {
@@ -1326,6 +1639,7 @@ function initApp() {
 
       item.targetWidth = targetWidth;
       item.targetHeight = targetHeight;
+      item.resizeMode = effectiveMode;
       item.outputMime = outputMime;
       item.outputBlob = finalBlob;
       item.outputUrl = URL.createObjectURL(finalBlob);
@@ -1341,6 +1655,7 @@ function initApp() {
       item.errorMessage = '';
 
       updateSingleRow(item);
+      updateNamingPreview();
     } catch (err) {
       if (decoded) decoded.cleanup();
       if (generation !== state.processingGen) return;
@@ -1426,6 +1741,7 @@ function initApp() {
         outputUrl: null,
         outputBlob: null,
         outputName: file.name,
+        resizeMode: 'fit',
         keptOriginal: false,
         underLimit: false,
         convertedForSizeLimit: false,
@@ -1450,6 +1766,7 @@ function initApp() {
 
     if (accepted.length === 0) return;
 
+    refreshOutputNames();
     renderQueue();
     processQueue(accepted);
   }
@@ -1471,6 +1788,7 @@ function initApp() {
     updateSummary();
 
     try {
+      refreshOutputNames();
       const zip = new JSZipCtor();
       const usedNames = new Set();
       for (const item of readyItems) {
@@ -1507,6 +1825,96 @@ function initApp() {
     }
   }
 
+  function computeItemOutputName(item, index, total) {
+    const outMime = item.outputMime || resolveOutputMime(item.inputMime, state.format);
+    return buildOutputFilename(item.originalName, outMime, item.inputMime, item.keptOriginal, {
+      pattern: state.filenamePattern,
+      index,
+      total,
+      width: item.targetWidth || item.srcWidth || 0,
+      height: item.targetHeight || item.srcHeight || 0,
+    });
+  }
+
+  function syncNamingPresetButtons() {
+    const activePattern = (state.filenamePattern || '').trim() || '{name}';
+    namingPresetButtons.forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.pattern === activePattern);
+    });
+  }
+
+  function updateNamingPreview() {
+    if (!namingPreview) return;
+    if (state.items.length > 0) {
+      const first = state.items[0];
+      const outName = computeItemOutputName(first, 1, state.items.length);
+      namingPreview.textContent = `${first.originalName} → ${outName}`;
+      return;
+    }
+    const sampleOutMime = state.format === 'original' ? 'image/jpeg' : state.format;
+    const sampleName = buildOutputFilename('photo.jpg', sampleOutMime, 'image/jpeg', false, {
+      pattern: state.filenamePattern,
+      index: 1,
+      total: 1,
+      width: state.maxWidth || 1200,
+      height: state.maxHeight || 800,
+    });
+    namingPreview.textContent = `photo.jpg → ${sampleName}`;
+  }
+
+  function refreshOutputNames() {
+    const total = state.items.length;
+    state.items.forEach((item, idx) => {
+      const nextName = computeItemOutputName(item, idx + 1, total);
+      item.outputName = nextName;
+      const dlBtn = queueList.querySelector(`[data-id="${item.id}"] .row-download`);
+      if (dlBtn) {
+        dlBtn.setAttribute('aria-label', `Download ${nextName}`);
+        dlBtn.title = `Download as ${nextName}`;
+      }
+    });
+    syncNamingPresetButtons();
+    updateNamingPreview();
+  }
+
+  function syncResizeModeUI() {
+    const hasBoth = state.maxWidth !== null && state.maxHeight !== null;
+    if (resizeModeRow) {
+      resizeModeRow.dataset.enabled = String(hasBoth);
+    }
+    resizeModeButtons.forEach((btn) => {
+      const btnMode = btn.dataset.resizeMode || 'fit';
+      btn.disabled = !hasBoth;
+      btn.setAttribute('aria-checked', String(btnMode === state.resizeMode));
+    });
+    if (padFillGroup) {
+      padFillGroup.hidden = !(hasBoth && state.resizeMode === 'pad');
+    }
+    padFillButtons.forEach((btn) => {
+      const btnFill = btn.dataset.padFill || 'white';
+      btn.setAttribute('aria-checked', String(btnFill === state.padFill));
+    });
+    if (resizeHint) {
+      if (!hasBoth) {
+        resizeHint.textContent = 'Preserves aspect ratio; never upscales';
+      } else if (state.resizeMode === 'crop') {
+        resizeHint.textContent = 'Center-crops to exact W × H without stretching';
+      } else if (state.resizeMode === 'pad') {
+        if (state.padFill === 'transparent' && state.format === 'image/jpeg') {
+          resizeHint.textContent = 'Pads exact W × H (JPEG fills transparent with white)';
+        } else if (state.padFill === 'transparent') {
+          resizeHint.textContent = 'Pads exact W × H (transparent; white for JPEG)';
+        } else if (state.padFill === 'black') {
+          resizeHint.textContent = 'Pads exact W × H with black background';
+        } else {
+          resizeHint.textContent = 'Pads exact W × H with white background';
+        }
+      } else {
+        resizeHint.textContent = 'Fits inside W × H; preserves aspect ratio';
+      }
+    }
+  }
+
   function saveSettings() {
     try {
       localStorage.setItem(
@@ -1518,6 +1926,9 @@ function initApp() {
           format: state.format,
           maxWidth: state.maxWidth,
           maxHeight: state.maxHeight,
+          resizeMode: state.resizeMode,
+          padFill: state.padFill,
+          filenamePattern: state.filenamePattern,
         })
       );
     } catch {
@@ -1565,6 +1976,12 @@ function initApp() {
     maxWidthInput.value = state.maxWidth !== null ? String(state.maxWidth) : '';
     maxHeightInput.value = state.maxHeight !== null ? String(state.maxHeight) : '';
     syncDimPresetButtons();
+    syncResizeModeUI();
+
+    if (filenamePatternInput) {
+      filenamePatternInput.value = state.filenamePattern || '{name}';
+    }
+    refreshOutputNames();
 
     updateQualityHint();
     syncResetButton();
@@ -1601,13 +2018,56 @@ function initApp() {
     applyTheme(current === 'dark' ? 'light' : 'dark');
   });
 
+  function handleFolderEntries(entries) {
+    const hasSupported = entries.some((entry) => {
+      const file = entry && typeof entry === 'object' && 'file' in entry && entry.file ? entry.file : entry;
+      return Boolean(detectImageMime(file));
+    });
+    if (entries.length === 0 || !hasSupported) {
+      showNotice('No supported JPG, PNG, or WebP images found in selected folder.', 'warning');
+      showToast('No supported images found in folder');
+      return;
+    }
+    if (toastEl) {
+      clearTimeout(state.toastTimer);
+      toastEl.hidden = true;
+    }
+    addFiles(entries);
+  }
+
+  // Prevent programmatic clicks on hidden inputs from bubbling back to dropZone
+  fileInput.addEventListener('click', (event) => {
+    event.stopPropagation();
+  });
+
+  folderInput.addEventListener('click', (event) => {
+    event.stopPropagation();
+  });
+
   selectFilesBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     fileInput.click();
   });
 
-  selectFolderBtn.addEventListener('click', (event) => {
+  selectFolderBtn.addEventListener('click', async (event) => {
     event.stopPropagation();
+    if (typeof window.showDirectoryPicker === 'function') {
+      try {
+        const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+        const entries = await readFilesFromDirectoryHandle(dirHandle);
+        handleFolderEntries(entries);
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return;
+        }
+        if (err && err.name === 'SecurityError') {
+          folderInput.click();
+          return;
+        }
+        showNotice('Could not open the selected folder.', 'error');
+      }
+      return;
+    }
     folderInput.click();
   });
 
@@ -1628,8 +2088,9 @@ function initApp() {
   });
 
   folderInput.addEventListener('change', () => {
-    addFiles(folderInput.files);
+    const files = Array.from(folderInput.files || []);
     folderInput.value = '';
+    handleFolderEntries(files);
   });
 
   ['dragenter', 'dragover'].forEach((evtName) => {
@@ -1718,6 +2179,8 @@ function initApp() {
         other.setAttribute('aria-checked', String(other === btn));
       });
       updateQualityHint();
+      syncResizeModeUI();
+      refreshOutputNames();
       saveSettings();
       reprocessAll();
     });
@@ -1729,6 +2192,7 @@ function initApp() {
     state.maxWidth = nextW;
     state.maxHeight = nextH;
     syncDimPresetButtons();
+    syncResizeModeUI();
     saveSettings();
     if (changed) {
       reprocessAll();
@@ -1767,6 +2231,93 @@ function initApp() {
     });
   }
 
+  resizeModeButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      const nextMode = btn.dataset.resizeMode || 'fit';
+      if (!ALLOWED_RESIZE_MODES.has(nextMode) || nextMode === state.resizeMode) return;
+      state.resizeMode = nextMode;
+      syncResizeModeUI();
+      saveSettings();
+      if (state.maxWidth !== null && state.maxHeight !== null) {
+        reprocessAll();
+      }
+    });
+  });
+
+  padFillButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextFill = btn.dataset.padFill || 'white';
+      if (!ALLOWED_PAD_FILLS.has(nextFill) || nextFill === state.padFill) return;
+      state.padFill = nextFill;
+      syncResizeModeUI();
+      saveSettings();
+      if (state.maxWidth !== null && state.maxHeight !== null && state.resizeMode === 'pad') {
+        reprocessAll();
+      }
+    });
+  });
+
+  if (namingToggleBtn && namingBar) {
+    namingToggleBtn.addEventListener('click', () => {
+      const willOpen = namingBar.hidden;
+      namingBar.hidden = !willOpen;
+      namingToggleBtn.setAttribute('aria-expanded', String(willOpen));
+      if (willOpen && filenamePatternInput) {
+        updateNamingPreview();
+        filenamePatternInput.focus();
+      }
+    });
+  }
+
+  function applyFilenamePattern(rawPattern) {
+    const nextPattern = String(rawPattern || '').trim().slice(0, 120) || '{name}';
+    state.filenamePattern = nextPattern;
+    saveSettings();
+    refreshOutputNames();
+  }
+
+  if (filenamePatternInput) {
+    filenamePatternInput.addEventListener('input', () => {
+      applyFilenamePattern(filenamePatternInput.value);
+    });
+    filenamePatternInput.addEventListener('change', () => {
+      const normalized = filenamePatternInput.value.trim().slice(0, 120) || '{name}';
+      filenamePatternInput.value = normalized;
+      applyFilenamePattern(normalized);
+    });
+  }
+
+  tokenButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const token = btn.dataset.token || '';
+      if (!token || !filenamePatternInput) return;
+      const start = filenamePatternInput.selectionStart;
+      const end = filenamePatternInput.selectionEnd;
+      const current = filenamePatternInput.value;
+      if (typeof start === 'number' && typeof end === 'number') {
+        filenamePatternInput.value = `${current.slice(0, start)}${token}${current.slice(end)}`;
+        const caret = start + token.length;
+        filenamePatternInput.focus();
+        filenamePatternInput.setSelectionRange(caret, caret);
+      } else {
+        filenamePatternInput.value = `${current}${token}`;
+        filenamePatternInput.focus();
+      }
+      applyFilenamePattern(filenamePatternInput.value);
+    });
+  });
+
+  namingPresetButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pattern = btn.dataset.pattern || '{name}';
+      if (filenamePatternInput) {
+        filenamePatternInput.value = pattern;
+      }
+      applyFilenamePattern(pattern);
+    });
+  });
+
   if (resetDefaultsBtn) {
     resetDefaultsBtn.addEventListener('click', () => {
       clearTimeout(state.resizeTimer);
@@ -1787,7 +2338,13 @@ function initApp() {
   clearAllBtn.addEventListener('click', clearAll);
   downloadZipBtn.addEventListener('click', downloadAllAsZip);
 
-  // Comparison modal interactions (mouse, touch, keyboard, Escape, backdrop)
+  // Comparison modal interactions (mouse, touch, keyboard, Escape, batch stepping, backdrop)
+  if (comparePrevBtn) {
+    comparePrevBtn.addEventListener('click', () => stepCompareModal(-1));
+  }
+  if (compareNextBtn) {
+    compareNextBtn.addEventListener('click', () => stepCompareModal(1));
+  }
   zoomFitBtn.addEventListener('click', () => setCompareZoom('fit'));
   zoomActualBtn.addEventListener('click', () => setCompareZoom('actual'));
   compareCloseBtn.addEventListener('click', closeCompareModal);
@@ -1798,8 +2355,21 @@ function initApp() {
   });
 
   window.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !compareModal.hidden) {
+    if (compareModal.hidden) return;
+    if (event.key === 'Escape') {
       closeCompareModal();
+      return;
+    }
+    const targetTag = event.target && event.target.tagName ? event.target.tagName.toLowerCase() : '';
+    if (targetTag === 'input' || targetTag === 'textarea' || event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+    if (event.key === '[' || event.key === 'PageUp') {
+      event.preventDefault();
+      stepCompareModal(-1);
+    } else if (event.key === ']' || event.key === 'PageDown') {
+      event.preventDefault();
+      stepCompareModal(1);
     }
   });
 
@@ -1878,7 +2448,6 @@ function initApp() {
 
     event.preventDefault();
     const namedFiles = [];
-    const supportedNames = [];
 
     for (const blob of extracted) {
       const mime = detectImageMime(blob);
@@ -1887,16 +2456,15 @@ function initApp() {
       const filename = buildPastedFilename(mime, state.pastedCount);
       const wrapped = new File([blob], filename, { type: mime, lastModified: Date.now() });
       namedFiles.push(wrapped);
-      supportedNames.push(filename);
     }
 
     if (namedFiles.length > 0) {
       addFiles(namedFiles);
       const msg =
         namedFiles.length === 1
-          ? `Added pasted image: ${supportedNames[0]}`
-          : `Added ${namedFiles.length} pasted images from clipboard`;
-      showNotice(msg, 'info');
+          ? 'Added 1 image from clipboard'
+          : `Added ${namedFiles.length} images from clipboard`;
+      showToast(msg);
     }
   });
 

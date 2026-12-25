@@ -26,6 +26,85 @@ const MIME_TO_LABEL = {
 
 const THEME_STORAGE_KEY = 'tinybatch-theme';
 const VIEW_STORAGE_KEY = 'tinybatch-view';
+const SETTINGS_STORAGE_KEY = 'tinybatch-settings';
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  mode: 'quality',
+  quality: 80,
+  targetKB: 200,
+  format: 'original',
+  maxWidth: null,
+  maxHeight: null,
+});
+
+const ALLOWED_FORMATS = new Set(['original', 'image/webp', 'image/jpeg', 'image/png']);
+
+/**
+ * Sanitize a relative file path from webkitRelativePath or entry.fullPath.
+ */
+export function sanitizeRelativePath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  const normalized = rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const safeParts = normalized
+    .split('/')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && part !== '.' && part !== '..');
+  return safeParts.join('/');
+}
+
+/**
+ * Extract directory portion from a sanitized relative path (without trailing slash).
+ */
+export function extractRelativeDir(rawPath) {
+  const safe = sanitizeRelativePath(rawPath);
+  const lastSlash = safe.lastIndexOf('/');
+  return lastSlash > 0 ? safe.slice(0, lastSlash) : '';
+}
+
+/**
+ * Combine an item's relative directory with its processed output filename for ZIP export.
+ */
+export function buildOutputZipPath(outputName, relativeDir) {
+  const safeDir = sanitizeRelativePath(relativeDir);
+  const safeName = sanitizeRelativePath(outputName) || 'image';
+  if (!safeDir) return safeName;
+  const baseName = safeName.split('/').pop() || safeName;
+  return `${safeDir}/${baseName}`;
+}
+
+/**
+ * Normalize and validate stored compression settings from localStorage.
+ */
+export function normalizeStoredSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = src.mode === 'size' ? 'size' : DEFAULT_SETTINGS.mode;
+  const rawQuality = Number(src.quality);
+  const quality =
+    Number.isFinite(rawQuality) && rawQuality >= 1 && rawQuality <= 100
+      ? Math.round(rawQuality)
+      : DEFAULT_SETTINGS.quality;
+  const parsedKB = parseTargetSizeKB(src.targetKB);
+  const targetKB = parsedKB !== null ? parsedKB : DEFAULT_SETTINGS.targetKB;
+  const format = ALLOWED_FORMATS.has(src.format) ? src.format : DEFAULT_SETTINGS.format;
+  const maxWidth = parseDimensionLimit(src.maxWidth);
+  const maxHeight = parseDimensionLimit(src.maxHeight);
+  return { mode, quality, targetKB, format, maxWidth, maxHeight };
+}
+
+/**
+ * Return true when any persisted compression setting differs from defaults.
+ */
+export function settingsDifferFromDefaults(settings) {
+  if (!settings || typeof settings !== 'object') return false;
+  return (
+    settings.mode !== DEFAULT_SETTINGS.mode ||
+    settings.quality !== DEFAULT_SETTINGS.quality ||
+    settings.targetKB !== DEFAULT_SETTINGS.targetKB ||
+    settings.format !== DEFAULT_SETTINGS.format ||
+    settings.maxWidth !== DEFAULT_SETTINGS.maxWidth ||
+    settings.maxHeight !== DEFAULT_SETTINGS.maxHeight
+  );
+}
 
 /**
  * Format byte count into a concise human-readable string.
@@ -170,9 +249,11 @@ export function deduplicateFilename(filename, usedNames) {
     usedNames.add(filename);
     return filename;
   }
+  const lastSlash = filename.lastIndexOf('/');
   const lastDot = filename.lastIndexOf('.');
-  const base = lastDot > 0 ? filename.slice(0, lastDot) : filename;
-  const ext = lastDot > 0 ? filename.slice(lastDot) : '';
+  const hasExt = lastDot > lastSlash + 1;
+  const base = hasExt ? filename.slice(0, lastDot) : filename;
+  const ext = hasExt ? filename.slice(lastDot) : '';
   let counter = 2;
   let candidate = `${base}-${counter}${ext}`;
   while (usedNames.has(candidate)) {
@@ -435,22 +516,26 @@ function canvasToBlobAsync(canvas, mime, quality) {
 }
 
 async function readFilesFromDataTransfer(dataTransfer) {
-  const files = [];
+  const collected = [];
   const items = Array.from(dataTransfer.items || []);
   const entries = items
     .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
     .filter(Boolean);
 
   if (entries.length === 0) {
-    return Array.from(dataTransfer.files || []);
+    return Array.from(dataTransfer.files || []).map((file) => ({
+      file,
+      relativePath: sanitizeRelativePath(file.webkitRelativePath || ''),
+    }));
   }
 
-  async function walkEntry(entry) {
+  async function walkEntry(entry, parentPath = '') {
     if (entry.isFile) {
       await new Promise((resolve) => {
         entry.file(
           (file) => {
-            files.push(file);
+            const full = sanitizeRelativePath(entry.fullPath || (parentPath ? `${parentPath}/${file.name}` : file.name));
+            collected.push({ file, relativePath: full });
             resolve();
           },
           () => resolve()
@@ -459,6 +544,7 @@ async function readFilesFromDataTransfer(dataTransfer) {
       return;
     }
     if (entry.isDirectory) {
+      const dirPath = sanitizeRelativePath(entry.fullPath || (parentPath ? `${parentPath}/${entry.name}` : entry.name));
       const reader = entry.createReader();
       const batch = [];
       let readMore = true;
@@ -476,15 +562,15 @@ async function readFilesFromDataTransfer(dataTransfer) {
         }
       }
       for (const child of batch) {
-        await walkEntry(child);
+        await walkEntry(child, dirPath);
       }
     }
   }
 
   for (const entry of entries) {
-    await walkEntry(entry);
+    await walkEntry(entry, '');
   }
-  return files;
+  return collected;
 }
 
 function triggerBlobDownload(blob, filename) {
@@ -542,6 +628,9 @@ function initApp() {
   const formatButtons = Array.from(document.querySelectorAll('.seg-btn[data-format]'));
   const maxWidthInput = document.getElementById('max-width');
   const maxHeightInput = document.getElementById('max-height');
+  const dimPresetButtons = Array.from(document.querySelectorAll('.preset-btn[data-dim]'));
+  const clearDimsBtn = document.getElementById('clear-dims-btn');
+  const resetDefaultsBtn = document.getElementById('reset-defaults-btn');
   const noticeBanner = document.getElementById('notice-banner');
   const queueEmpty = document.getElementById('queue-empty');
   const queueToolbar = document.getElementById('queue-toolbar');
@@ -567,6 +656,8 @@ function initApp() {
   const zoomFitBtn = document.getElementById('zoom-fit-btn');
   const zoomActualBtn = document.getElementById('zoom-actual-btn');
   const compareCloseBtn = document.getElementById('compare-close-btn');
+  const installSep = document.getElementById('install-sep');
+  const installAppBtn = document.getElementById('install-app-btn');
 
   // Theme setup
   function applyTheme(theme) {
@@ -766,13 +857,16 @@ function initApp() {
     const nameEl = document.createElement('div');
     nameEl.className = 'item-name';
     nameEl.textContent = item.originalName;
-    nameEl.title = item.originalName;
+    nameEl.title = item.relativeDir ? `${item.relativeDir}/${item.originalName}` : item.originalName;
     info.appendChild(nameEl);
 
     const meta = document.createElement('div');
     meta.className = 'item-meta';
 
     const parts = [];
+    if (item.relativeDir) {
+      parts.push(item.relativeDir);
+    }
     if (item.srcWidth && item.srcHeight) {
       if (item.targetWidth && item.targetHeight && (item.targetWidth !== item.srcWidth || item.targetHeight !== item.srcHeight)) {
         parts.push(`${item.srcWidth}×${item.srcHeight} → ${item.targetWidth}×${item.targetHeight}`);
@@ -1304,7 +1398,12 @@ function initApp() {
     const accepted = [];
     let skippedCount = 0;
 
-    for (const file of fileList) {
+    for (const entry of fileList) {
+      const isWrapped = entry && typeof entry === 'object' && 'file' in entry && entry.file;
+      const file = isWrapped ? entry.file : entry;
+      const rawRelativePath = isWrapped ? entry.relativePath : file?.webkitRelativePath || '';
+      const relativeDir = extractRelativeDir(rawRelativePath);
+
       const mime = detectImageMime(file);
       if (!mime) {
         skippedCount += 1;
@@ -1314,6 +1413,7 @@ function initApp() {
         id: state.nextId++,
         file,
         originalName: file.name,
+        relativeDir,
         inputMime: mime,
         outputMime: resolveOutputMime(mime, state.format),
         originalSize: file.size,
@@ -1361,7 +1461,7 @@ function initApp() {
     const JSZipCtor = window.JSZip;
     if (typeof JSZipCtor !== 'function') {
       showNotice(
-        'JSZip failed to load from CDN. Check your internet connection or download files individually.',
+        'JSZip is unavailable. Refresh the page or download files individually.',
         'error'
       );
       return;
@@ -1374,8 +1474,9 @@ function initApp() {
       const zip = new JSZipCtor();
       const usedNames = new Set();
       for (const item of readyItems) {
-        const safeName = deduplicateFilename(item.outputName || item.originalName, usedNames);
-        zip.file(safeName, item.outputBlob);
+        const targetPath = buildOutputZipPath(item.outputName || item.originalName, item.relativeDir);
+        const safePath = deduplicateFilename(targetPath, usedNames);
+        zip.file(safePath, item.outputBlob);
       }
       const zipBlob = await zip.generateAsync({
         type: 'blob',
@@ -1406,12 +1507,80 @@ function initApp() {
     }
   }
 
+  function saveSettings() {
+    try {
+      localStorage.setItem(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          mode: state.mode,
+          quality: state.quality,
+          targetKB: state.targetKB,
+          format: state.format,
+          maxWidth: state.maxWidth,
+          maxHeight: state.maxHeight,
+        })
+      );
+    } catch {
+      // Ignore storage restrictions
+    }
+    syncResetButton();
+  }
+
+  function syncResetButton() {
+    if (!resetDefaultsBtn) return;
+    resetDefaultsBtn.hidden = !settingsDifferFromDefaults(state);
+  }
+
   function syncPresetButtons() {
     presetButtons.forEach((btn) => {
       const kb = Number(btn.dataset.kb);
       btn.classList.toggle('is-active', state.targetKB === kb);
     });
   }
+
+  function syncDimPresetButtons() {
+    dimPresetButtons.forEach((btn) => {
+      const dim = Number(btn.dataset.dim);
+      btn.classList.toggle('is-active', state.maxWidth === dim && state.maxHeight === null);
+    });
+  }
+
+  function applySettingsToUI() {
+    modeQualityBtn.setAttribute('aria-checked', String(state.mode === 'quality'));
+    modeSizeBtn.setAttribute('aria-checked', String(state.mode === 'size'));
+    qualityModePanel.hidden = state.mode !== 'quality';
+    sizeModePanel.hidden = state.mode !== 'size';
+
+    qualitySlider.value = String(state.quality);
+    qualityValue.textContent = `${state.quality}%`;
+
+    targetSizeInput.value = String(state.targetKB);
+    syncPresetButtons();
+
+    formatButtons.forEach((btn) => {
+      const btnFmt = btn.dataset.format || 'original';
+      btn.setAttribute('aria-checked', String(btnFmt === state.format));
+    });
+
+    maxWidthInput.value = state.maxWidth !== null ? String(state.maxWidth) : '';
+    maxHeightInput.value = state.maxHeight !== null ? String(state.maxHeight) : '';
+    syncDimPresetButtons();
+
+    updateQualityHint();
+    syncResetButton();
+  }
+
+  // Restore saved compression settings on boot
+  try {
+    const rawSettings = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (rawSettings) {
+      const parsed = normalizeStoredSettings(JSON.parse(rawSettings));
+      Object.assign(state, parsed);
+    }
+  } catch {
+    Object.assign(state, DEFAULT_SETTINGS);
+  }
+  applySettingsToUI();
 
   function setCompressionMode(nextMode) {
     const resolved = nextMode === 'size' ? 'size' : 'quality';
@@ -1422,6 +1591,7 @@ function initApp() {
     qualityModePanel.hidden = resolved !== 'quality';
     sizeModePanel.hidden = resolved !== 'size';
     updateQualityHint();
+    saveSettings();
     reprocessAll();
   }
 
@@ -1494,9 +1664,11 @@ function initApp() {
     const value = Number(qualitySlider.value);
     state.quality = value;
     qualityValue.textContent = `${value}%`;
+    saveSettings();
   });
 
   qualitySlider.addEventListener('change', () => {
+    saveSettings();
     reprocessAll();
   });
 
@@ -1508,6 +1680,7 @@ function initApp() {
       const changed = nextKB !== state.targetKB;
       state.targetKB = nextKB;
       syncPresetButtons();
+      saveSettings();
       if (changed && state.mode === 'size') {
         reprocessAll();
       }
@@ -1536,8 +1709,6 @@ function initApp() {
     });
   });
 
-  syncPresetButtons();
-
   formatButtons.forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextFormat = btn.dataset.format || 'original';
@@ -1547,19 +1718,29 @@ function initApp() {
         other.setAttribute('aria-checked', String(other === btn));
       });
       updateQualityHint();
+      saveSettings();
       reprocessAll();
     });
   });
+
+  function applyDimensions(nextW, nextH) {
+    clearTimeout(state.resizeTimer);
+    const changed = nextW !== state.maxWidth || nextH !== state.maxHeight;
+    state.maxWidth = nextW;
+    state.maxHeight = nextH;
+    syncDimPresetButtons();
+    saveSettings();
+    if (changed) {
+      reprocessAll();
+    }
+  }
 
   function scheduleDimensionReprocess() {
     clearTimeout(state.resizeTimer);
     state.resizeTimer = setTimeout(() => {
       const nextW = parseDimensionLimit(maxWidthInput.value);
       const nextH = parseDimensionLimit(maxHeightInput.value);
-      if (nextW === state.maxWidth && nextH === state.maxHeight) return;
-      state.maxWidth = nextW;
-      state.maxHeight = nextH;
-      reprocessAll();
+      applyDimensions(nextW, nextH);
     }, 220);
   }
 
@@ -1567,6 +1748,39 @@ function initApp() {
   maxHeightInput.addEventListener('input', scheduleDimensionReprocess);
   maxWidthInput.addEventListener('change', scheduleDimensionReprocess);
   maxHeightInput.addEventListener('change', scheduleDimensionReprocess);
+
+  dimPresetButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const dim = Number(btn.dataset.dim);
+      if (!Number.isFinite(dim) || dim <= 0) return;
+      maxWidthInput.value = String(dim);
+      maxHeightInput.value = '';
+      applyDimensions(dim, null);
+    });
+  });
+
+  if (clearDimsBtn) {
+    clearDimsBtn.addEventListener('click', () => {
+      maxWidthInput.value = '';
+      maxHeightInput.value = '';
+      applyDimensions(null, null);
+    });
+  }
+
+  if (resetDefaultsBtn) {
+    resetDefaultsBtn.addEventListener('click', () => {
+      clearTimeout(state.resizeTimer);
+      clearTimeout(state.sizeTimer);
+      Object.assign(state, DEFAULT_SETTINGS);
+      applySettingsToUI();
+      try {
+        localStorage.removeItem(SETTINGS_STORAGE_KEY);
+      } catch {
+        // Ignore storage restrictions
+      }
+      reprocessAll();
+    });
+  }
 
   viewListBtn.addEventListener('click', () => applyView('list'));
   viewGridBtn.addEventListener('click', () => applyView('grid'));
@@ -1693,7 +1907,51 @@ function initApp() {
     }
   });
 
-  updateQualityHint();
+  // Subtle PWA install trigger (only revealed on beforeinstallprompt, hidden in standalone)
+  let deferredInstallPrompt = null;
+  const isStandalone =
+    (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) ||
+    window.navigator.standalone === true;
+
+  function setInstallVisible(visible) {
+    if (!installAppBtn || !installSep) return;
+    const show = visible && !isStandalone;
+    installAppBtn.hidden = !show;
+    installSep.hidden = !show;
+  }
+
+  if (!isStandalone && installAppBtn) {
+    window.addEventListener('beforeinstallprompt', (event) => {
+      event.preventDefault();
+      deferredInstallPrompt = event;
+      setInstallVisible(true);
+    });
+
+    window.addEventListener('appinstalled', () => {
+      deferredInstallPrompt = null;
+      setInstallVisible(false);
+    });
+
+    installAppBtn.addEventListener('click', async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      try {
+        await deferredInstallPrompt.userChoice;
+      } catch {
+        // Ignore user dismissal errors
+      }
+      deferredInstallPrompt = null;
+      setInstallVisible(false);
+    });
+  }
+
+  // Register offline Service Worker
+  if ('serviceWorker' in navigator && window.location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+      // Service worker registration skipped if unsupported by host environment
+    });
+  }
+
   updateSummary();
 }
 

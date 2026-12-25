@@ -15,19 +15,17 @@
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <meta name="theme-color" content="#0b0e13" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="TinyBatch" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
     <link rel="stylesheet" href="./style.css" />
-    <script
-      src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"
-      integrity="sha384-+mbV2IY1Zk/X1p/nWllGySJSUN8uMs+gUAN10Or95UBH0fpj6GfKgPmgC5EXieXG"
-      crossorigin="anonymous"
-      defer
-    ></script>
+    <script src="./vendor/jszip.min.js" defer></script>
   </head>
   <body>
     <div class="app-shell">
@@ -221,7 +219,12 @@
           <div class="control-divider" aria-hidden="true"></div>
 
           <div class="control-group control-resize">
-            <span class="control-label">Max dimensions</span>
+            <div class="control-header">
+              <span class="control-label">Max dimensions</span>
+              <button id="reset-defaults-btn" type="button" class="reset-defaults-btn" hidden>
+                Reset defaults
+              </button>
+            </div>
             <div class="dim-inputs">
               <label class="dim-field">
                 <span class="dim-prefix">W</span>
@@ -252,6 +255,13 @@
                 />
                 <span class="dim-unit">px</span>
               </label>
+            </div>
+            <div class="preset-group dim-presets" role="group" aria-label="Quick width presets">
+              <button type="button" class="preset-btn" data-dim="1920">1920px</button>
+              <button type="button" class="preset-btn" data-dim="1200">1200px</button>
+              <button type="button" class="preset-btn" data-dim="800">800px</button>
+              <button type="button" class="preset-btn" data-dim="512">512px</button>
+              <button id="clear-dims-btn" type="button" class="preset-btn preset-clear">Clear</button>
             </div>
             <p class="control-hint">Preserves aspect ratio; never upscales</p>
           </div>
@@ -341,6 +351,13 @@
             target="_blank"
             rel="noopener noreferrer"
           >View Source on GitHub</a>
+          <span id="install-sep" class="footer-sep" aria-hidden="true" hidden>·</span>
+          <button
+            id="install-app-btn"
+            type="button"
+            class="footer-link footer-btn"
+            hidden
+          >Install offline app</button>
         </p>
       </footer>
     </div>

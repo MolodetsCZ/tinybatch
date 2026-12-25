@@ -336,7 +336,7 @@
           All processing happens locally on your device. Zero data leaves your browser.
           <span class="footer-sep" aria-hidden="true">·</span>
           <a
-            href="https://github.com/"
+            href="https://github.com/MolodetsCZ/tinybatch"
             class="footer-link"
             target="_blank"
             rel="noopener noreferrer"
@@ -396,45 +396,47 @@
           </div>
         </div>
 
-        <div id="compare-stage" class="compare-stage is-fit">
-          <div id="compare-frame" class="compare-frame" style="--split: 50%;">
-            <img
-              id="compare-after-img"
-              class="compare-img compare-after"
-              alt="Compressed image preview"
-              draggable="false"
-            />
-            <div class="compare-before-layer">
+        <div class="compare-stage-wrap">
+          <div id="compare-stage" class="compare-stage is-fit">
+            <div id="compare-frame" class="compare-frame" style="--split: 50%;">
               <img
-                id="compare-before-img"
-                class="compare-img compare-before"
-                alt="Original image preview"
+                id="compare-after-img"
+                class="compare-img compare-after"
+                alt="Compressed image preview"
                 draggable="false"
               />
-            </div>
+              <div class="compare-before-layer">
+                <img
+                  id="compare-before-img"
+                  class="compare-img compare-before"
+                  alt="Original image preview"
+                  draggable="false"
+                />
+              </div>
 
-            <span class="compare-tag compare-tag-left" aria-hidden="true">Original</span>
-            <span class="compare-tag compare-tag-right" aria-hidden="true">Compressed</span>
-
-            <div
-              id="compare-handle"
-              class="compare-handle"
-              role="slider"
-              tabindex="0"
-              aria-label="Before and after split position"
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow="50"
-            >
-              <div class="compare-handle-line"></div>
-              <div class="compare-handle-knob" aria-hidden="true">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="9 18 3 12 9 6" />
-                  <polyline points="15 6 21 12 15 18" />
-                </svg>
+              <div
+                id="compare-handle"
+                class="compare-handle"
+                role="slider"
+                tabindex="0"
+                aria-label="Before and after split position"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="50"
+              >
+                <div class="compare-handle-line"></div>
+                <div class="compare-handle-knob" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 3 12 9 6" />
+                    <polyline points="15 6 21 12 15 18" />
+                  </svg>
+                </div>
               </div>
             </div>
           </div>
+
+          <span class="compare-tag compare-tag-left" aria-hidden="true">Original</span>
+          <span class="compare-tag compare-tag-right" aria-hidden="true">Compressed</span>
         </div>
 
         <div class="modal-meta">

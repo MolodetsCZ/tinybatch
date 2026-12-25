@@ -1,0 +1,1706 @@
+/**
+ * TinyBatch — 100% Client-Side Batch Image Compressor, Resizer & Converter
+ * Pure ES6 JavaScript using native HTML5 Canvas API and JSZip.
+ */
+
+export const SUPPORTED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+const EXT_TO_MIME = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+
+const MIME_TO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
+
+const MIME_TO_LABEL = {
+  'image/jpeg': 'JPEG',
+  'image/png': 'PNG',
+  'image/webp': 'WebP',
+};
+
+const THEME_STORAGE_KEY = 'tinybatch-theme';
+const VIEW_STORAGE_KEY = 'tinybatch-view';
+
+/**
+ * Format byte count into a concise human-readable string.
+ */
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const decimals = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(decimals)} ${units[unitIndex]}`;
+}
+
+/**
+ * Normalize a file's MIME type using extension fallback for browsers that omit file.type.
+ */
+export function detectImageMime(file) {
+  if (file && SUPPORTED_MIMES.has(file.type)) {
+    return file.type;
+  }
+  const name = file && typeof file.name === 'string' ? file.name : '';
+  const dotIdx = name.lastIndexOf('.');
+  if (dotIdx !== -1) {
+    const ext = name.slice(dotIdx + 1).toLowerCase();
+    if (EXT_TO_MIME[ext]) return EXT_TO_MIME[ext];
+  }
+  return '';
+}
+
+/**
+ * Resolve desired output MIME type given input MIME and user format setting.
+ */
+export function resolveOutputMime(inputMime, formatSetting) {
+  if (formatSetting === 'original' || !SUPPORTED_MIMES.has(formatSetting)) {
+    return SUPPORTED_MIMES.has(inputMime) ? inputMime : 'image/jpeg';
+  }
+  return formatSetting;
+}
+
+/**
+ * Parse an optional positive integer dimension from an input string.
+ */
+export function parseDimensionLimit(rawValue) {
+  if (rawValue === null || rawValue === undefined || String(rawValue).trim() === '') {
+    return null;
+  }
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || num <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.min(16384, Math.floor(num)));
+}
+
+/**
+ * Compute target width/height preserving aspect ratio without ever upscaling.
+ */
+export function computeTargetDimensions(srcWidth, srcHeight, maxWidth, maxHeight) {
+  const safeW = Math.max(1, Math.round(srcWidth));
+  const safeH = Math.max(1, Math.round(srcHeight));
+  const limitW = parseDimensionLimit(maxWidth);
+  const limitH = parseDimensionLimit(maxHeight);
+
+  let scale = 1;
+  if (limitW !== null && safeW > limitW) {
+    scale = Math.min(scale, limitW / safeW);
+  }
+  if (limitH !== null && safeH > limitH) {
+    scale = Math.min(scale, limitH / safeH);
+  }
+
+  if (scale >= 1) {
+    return { width: safeW, height: safeH, resized: false };
+  }
+
+  const width = Math.max(1, Math.round(safeW * scale));
+  const height = Math.max(1, Math.round(safeH * scale));
+  return { width, height, resized: width !== safeW || height !== safeH };
+}
+
+/**
+ * Build output filename matching the chosen MIME type (or original name if kept).
+ */
+export function buildOutputFilename(originalName, outputMime, originalMime, keptOriginal) {
+  if (keptOriginal && outputMime === originalMime) {
+    return originalName;
+  }
+  const lastDot = originalName.lastIndexOf('.');
+  const baseName = lastDot > 0 ? originalName.slice(0, lastDot) : originalName;
+  const targetExt = MIME_TO_EXT[outputMime] || 'jpg';
+  if (outputMime === originalMime && lastDot > 0) {
+    return originalName;
+  }
+  return `${baseName}.${targetExt}`;
+}
+
+/**
+ * Decide whether to keep the original file when re-encoding does not improve size
+ * and neither format nor dimensions changed.
+ */
+export function evaluateCompressionResult({
+  originalSize,
+  encodedSize,
+  inputMime,
+  outputMime,
+  srcWidth,
+  srcHeight,
+  targetWidth,
+  targetHeight,
+}) {
+  const formatUnchanged = inputMime === outputMime;
+  const dimensionsUnchanged = srcWidth === targetWidth && srcHeight === targetHeight;
+  const didNotShrink = encodedSize >= originalSize;
+
+  if (formatUnchanged && dimensionsUnchanged && didNotShrink) {
+    return { keepOriginal: true, finalSize: originalSize };
+  }
+  return { keepOriginal: false, finalSize: encodedSize };
+}
+
+/**
+ * Calculate byte and percentage delta between original and output sizes.
+ */
+export function calculateSavings(originalSize, finalSize) {
+  if (!Number.isFinite(originalSize) || originalSize <= 0) {
+    return { bytesSaved: 0, percent: 0 };
+  }
+  const bytesSaved = originalSize - finalSize;
+  const percent = Math.round((bytesSaved / originalSize) * 100);
+  return { bytesSaved, percent };
+}
+
+/**
+ * Ensure unique filenames inside a ZIP archive.
+ */
+export function deduplicateFilename(filename, usedNames) {
+  if (!usedNames.has(filename)) {
+    usedNames.add(filename);
+    return filename;
+  }
+  const lastDot = filename.lastIndexOf('.');
+  const base = lastDot > 0 ? filename.slice(0, lastDot) : filename;
+  const ext = lastDot > 0 ? filename.slice(lastDot) : '';
+  let counter = 2;
+  let candidate = `${base}-${counter}${ext}`;
+  while (usedNames.has(candidate)) {
+    counter += 1;
+    candidate = `${base}-${counter}${ext}`;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+/**
+ * Format human label for a MIME type.
+ */
+export function formatMimeLabel(mime) {
+  return MIME_TO_LABEL[mime] || mime.replace('image/', '').toUpperCase();
+}
+
+/**
+ * Parse a target file size limit in kilobytes (1 KB to 51200 KB).
+ */
+export function parseTargetSizeKB(rawValue) {
+  if (rawValue === null || rawValue === undefined || String(rawValue).trim() === '') {
+    return null;
+  }
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || num <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.min(51200, Math.round(num)));
+}
+
+/**
+ * Scale dimensions down by a factor (default 15% step) while preserving aspect ratio.
+ */
+export function computeDownscaledDimensions(width, height, factor = 0.85, minSide = 16) {
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  if (safeW <= minSide && safeH <= minSide) {
+    return { width: safeW, height: safeH, changed: false };
+  }
+  const nextW = Math.max(1, Math.min(safeW - (safeW > minSide ? 1 : 0), Math.round(safeW * factor)));
+  const nextH = Math.max(1, Math.min(safeH - (safeH > minSide ? 1 : 0), Math.round(safeH * factor)));
+  return {
+    width: nextW,
+    height: nextH,
+    changed: nextW !== safeW || nextH !== safeH,
+  };
+}
+
+/**
+ * Determine output MIME type in Exact Size Mode, automatically converting PNG to WebP
+ * because native Canvas PNG encoding ignores the quality parameter.
+ */
+export function resolveExactSizeFormat(inputMime, formatSetting) {
+  const desired = resolveOutputMime(inputMime, formatSetting);
+  if (desired === 'image/png') {
+    return { outputMime: 'image/webp', convertedForSizeLimit: true };
+  }
+  return { outputMime: desired, convertedForSizeLimit: false };
+}
+
+/**
+ * Binary-search over [minQuality, maxQuality] to find the highest encoding quality
+ * whose resulting blob size is strictly less than or equal to targetBytes.
+ */
+export async function searchQualityForTargetSize({
+  targetBytes,
+  encodeAtQuality,
+  minQuality = 0.05,
+  maxQuality = 1.0,
+  iterations = 8,
+  shouldAbort = () => false,
+}) {
+  if (shouldAbort()) return { aborted: true };
+
+  // Fast path: check maximum quality first
+  const highBlob = await encodeAtQuality(maxQuality);
+  if (shouldAbort()) return { aborted: true };
+  if (highBlob.size <= targetBytes) {
+    return { aborted: false, fitted: true, blob: highBlob, quality: maxQuality, steps: 1 };
+  }
+
+  // Fast bailout: if minimum quality exceeds target, caller should downscale
+  const lowBlob = await encodeAtQuality(minQuality);
+  if (shouldAbort()) return { aborted: true };
+  if (lowBlob.size > targetBytes) {
+    return { aborted: false, fitted: false, blob: lowBlob, quality: minQuality, steps: 2 };
+  }
+
+  let low = minQuality;
+  let high = maxQuality;
+  let bestBlob = lowBlob;
+  let bestQuality = minQuality;
+  let steps = 2;
+
+  for (let i = 0; i < iterations; i += 1) {
+    if (shouldAbort()) return { aborted: true };
+    const mid = (low + high) / 2;
+    const midBlob = await encodeAtQuality(mid);
+    steps += 1;
+    if (midBlob.size <= targetBytes) {
+      bestBlob = midBlob;
+      bestQuality = mid;
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+
+  return { aborted: false, fitted: true, blob: bestBlob, quality: bestQuality, steps };
+}
+
+/**
+ * Generate a clean filename for an image pasted from the clipboard.
+ */
+export function buildPastedFilename(mime, index) {
+  const safeIndex = Math.max(1, Math.floor(Number(index) || 1));
+  const ext = MIME_TO_EXT[mime] || 'png';
+  return `pasted-image-${safeIndex}.${ext}`;
+}
+
+/**
+ * Clamp comparison slider split percentage within [0, 100].
+ */
+export function clampSplitPercent(value) {
+  if (!Number.isFinite(value)) return 50;
+  return Math.max(0, Math.min(100, value));
+}
+
+// ---------------------------------------------------------------------------
+// Browser Application
+// ---------------------------------------------------------------------------
+
+function createSvgElement(tag, attrs, children = []) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    el.setAttribute(key, value);
+  }
+  for (const child of children) {
+    el.appendChild(child);
+  }
+  return el;
+}
+
+function createDownloadIcon() {
+  return createSvgElement(
+    'svg',
+    {
+      width: '13',
+      height: '13',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    [
+      createSvgElement('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
+      createSvgElement('polyline', { points: '7 10 12 15 17 10' }),
+      createSvgElement('line', { x1: '12', y1: '15', x2: '12', y2: '3' }),
+    ]
+  );
+}
+
+function createCloseIcon() {
+  return createSvgElement(
+    'svg',
+    {
+      width: '14',
+      height: '14',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    [
+      createSvgElement('line', { x1: '18', y1: '6', x2: '6', y2: '18' }),
+      createSvgElement('line', { x1: '6', y1: '6', x2: '18', y2: '18' }),
+    ]
+  );
+}
+
+function createCompareIcon() {
+  return createSvgElement(
+    'svg',
+    {
+      width: '13',
+      height: '13',
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+    [
+      createSvgElement('line', { x1: '12', y1: '3', x2: '12', y2: '21' }),
+      createSvgElement('polyline', { points: '8 8 4 12 8 16' }),
+      createSvgElement('polyline', { points: '16 8 20 12 16 16' }),
+    ]
+  );
+}
+
+function decodeImageFile(file) {
+  if (typeof createImageBitmap === 'function') {
+    return createImageBitmap(file, { imageOrientation: 'from-image' })
+      .then((bitmap) => ({
+        source: bitmap,
+        width: bitmap.width,
+        height: bitmap.height,
+        cleanup: () => {
+          if (typeof bitmap.close === 'function') bitmap.close();
+        },
+      }))
+      .catch(() => decodeWithImageElement(file));
+  }
+  return decodeWithImageElement(file);
+}
+
+function decodeWithImageElement(file) {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        source: img,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        cleanup: () => URL.revokeObjectURL(objectUrl),
+      });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Could not decode image'));
+    };
+    img.src = objectUrl;
+  });
+}
+
+function canvasToBlobAsync(canvas, mime, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          reject(new Error('Canvas encoding returned empty output'));
+          return;
+        }
+        resolve(blob);
+      },
+      mime,
+      mime === 'image/png' ? undefined : quality
+    );
+  });
+}
+
+async function readFilesFromDataTransfer(dataTransfer) {
+  const files = [];
+  const items = Array.from(dataTransfer.items || []);
+  const entries = items
+    .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
+    .filter(Boolean);
+
+  if (entries.length === 0) {
+    return Array.from(dataTransfer.files || []);
+  }
+
+  async function walkEntry(entry) {
+    if (entry.isFile) {
+      await new Promise((resolve) => {
+        entry.file(
+          (file) => {
+            files.push(file);
+            resolve();
+          },
+          () => resolve()
+        );
+      });
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const batch = [];
+      let readMore = true;
+      while (readMore) {
+        const chunk = await new Promise((resolve) => {
+          reader.readEntries(
+            (results) => resolve(results),
+            () => resolve([])
+          );
+        });
+        if (!chunk || chunk.length === 0) {
+          readMore = false;
+        } else {
+          batch.push(...chunk);
+        }
+      }
+      for (const child of batch) {
+        await walkEntry(child);
+      }
+    }
+  }
+
+  for (const entry of entries) {
+    await walkEntry(entry);
+  }
+  return files;
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function initApp() {
+  const state = {
+    items: [],
+    mode: 'quality',
+    quality: 80,
+    targetKB: 200,
+    format: 'original',
+    maxWidth: null,
+    maxHeight: null,
+    view: 'list',
+    processingGen: 0,
+    nextId: 1,
+    pastedCount: 0,
+    isZipping: false,
+    resizeTimer: null,
+    sizeTimer: null,
+    compareItemId: null,
+    compareZoom: 'fit',
+    compareSplit: 50,
+    lastCompareTrigger: null,
+  };
+
+  // DOM references
+  const root = document.documentElement;
+  const themeToggle = document.getElementById('theme-toggle');
+  const themeLabel = document.getElementById('theme-label');
+  const dropZone = document.getElementById('drop-zone');
+  const fileInput = document.getElementById('file-input');
+  const folderInput = document.getElementById('folder-input');
+  const selectFilesBtn = document.getElementById('select-files-btn');
+  const selectFolderBtn = document.getElementById('select-folder-btn');
+  const modeQualityBtn = document.getElementById('mode-quality-btn');
+  const modeSizeBtn = document.getElementById('mode-size-btn');
+  const qualityModePanel = document.getElementById('quality-mode-panel');
+  const sizeModePanel = document.getElementById('size-mode-panel');
+  const qualitySlider = document.getElementById('quality-slider');
+  const qualityValue = document.getElementById('quality-value');
+  const qualityHint = document.getElementById('quality-hint');
+  const targetSizeInput = document.getElementById('target-size-kb');
+  const sizeHint = document.getElementById('size-hint');
+  const presetButtons = Array.from(document.querySelectorAll('.preset-btn[data-kb]'));
+  const formatButtons = Array.from(document.querySelectorAll('.seg-btn[data-format]'));
+  const maxWidthInput = document.getElementById('max-width');
+  const maxHeightInput = document.getElementById('max-height');
+  const noticeBanner = document.getElementById('notice-banner');
+  const queueEmpty = document.getElementById('queue-empty');
+  const queueToolbar = document.getElementById('queue-toolbar');
+  const queueList = document.getElementById('queue-list');
+  const summaryCount = document.getElementById('summary-count');
+  const summarySizes = document.getElementById('summary-sizes');
+  const summarySaved = document.getElementById('summary-saved');
+  const summaryProgress = document.getElementById('summary-progress');
+  const viewListBtn = document.getElementById('view-list-btn');
+  const viewGridBtn = document.getElementById('view-grid-btn');
+  const clearAllBtn = document.getElementById('clear-all-btn');
+  const downloadZipBtn = document.getElementById('download-zip-btn');
+  const compareModal = document.getElementById('compare-modal');
+  const compareTitle = document.getElementById('compare-title');
+  const compareStage = document.getElementById('compare-stage');
+  const compareFrame = document.getElementById('compare-frame');
+  const compareBeforeImg = document.getElementById('compare-before-img');
+  const compareAfterImg = document.getElementById('compare-after-img');
+  const compareHandle = document.getElementById('compare-handle');
+  const compareOrigMeta = document.getElementById('compare-orig-meta');
+  const compareNewMeta = document.getElementById('compare-new-meta');
+  const compareDelta = document.getElementById('compare-delta');
+  const zoomFitBtn = document.getElementById('zoom-fit-btn');
+  const zoomActualBtn = document.getElementById('zoom-actual-btn');
+  const compareCloseBtn = document.getElementById('compare-close-btn');
+
+  // Theme setup
+  function applyTheme(theme) {
+    const resolved = theme === 'light' ? 'light' : 'dark';
+    root.setAttribute('data-theme', resolved);
+    if (themeLabel) {
+      themeLabel.textContent = resolved === 'dark' ? 'Light mode' : 'Dark mode';
+    }
+    themeToggle.setAttribute(
+      'aria-label',
+      resolved === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+    );
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, resolved);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+
+  let initialTheme = 'dark';
+  try {
+    const savedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+    if (savedTheme === 'light' || savedTheme === 'dark') {
+      initialTheme = savedTheme;
+    }
+  } catch {
+    initialTheme = 'dark';
+  }
+  applyTheme(initialTheme);
+
+  // View mode setup
+  function applyView(view) {
+    state.view = view === 'grid' ? 'grid' : 'list';
+    queueList.classList.toggle('view-list', state.view === 'list');
+    queueList.classList.toggle('view-grid', state.view === 'grid');
+    viewListBtn.classList.toggle('is-active', state.view === 'list');
+    viewGridBtn.classList.toggle('is-active', state.view === 'grid');
+    viewListBtn.setAttribute('aria-pressed', String(state.view === 'list'));
+    viewGridBtn.setAttribute('aria-pressed', String(state.view === 'grid'));
+    try {
+      localStorage.setItem(VIEW_STORAGE_KEY, state.view);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+
+  try {
+    const savedView = localStorage.getItem(VIEW_STORAGE_KEY);
+    if (savedView === 'grid' || savedView === 'list') {
+      applyView(savedView);
+    }
+  } catch {
+    applyView('list');
+  }
+
+  function showNotice(message, tone = 'info') {
+    if (!message) {
+      noticeBanner.hidden = true;
+      noticeBanner.replaceChildren();
+      noticeBanner.className = 'notice-banner';
+      return;
+    }
+    const text = document.createElement('span');
+    text.textContent = message;
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'notice-dismiss';
+    closeBtn.setAttribute('aria-label', 'Dismiss notice');
+    closeBtn.title = 'Dismiss';
+    closeBtn.appendChild(createCloseIcon());
+    closeBtn.addEventListener('click', () => showNotice(''));
+    noticeBanner.replaceChildren(text, closeBtn);
+    noticeBanner.className = `notice-banner${tone === 'warning' ? ' is-warning' : tone === 'error' ? ' is-error' : ''}`;
+    noticeBanner.hidden = false;
+  }
+
+  function revokeItemUrls(item) {
+    if (item.thumbUrl) {
+      URL.revokeObjectURL(item.thumbUrl);
+      item.thumbUrl = null;
+    }
+    if (item.outputUrl) {
+      URL.revokeObjectURL(item.outputUrl);
+      item.outputUrl = null;
+    }
+  }
+
+  function updateSummary() {
+    const total = state.items.length;
+    if (total === 0) {
+      queueEmpty.hidden = false;
+      queueToolbar.hidden = true;
+      queueList.hidden = true;
+      return;
+    }
+
+    queueEmpty.hidden = true;
+    queueToolbar.hidden = false;
+    queueList.hidden = false;
+
+    let originalTotal = 0;
+    let finalTotal = 0;
+    let doneCount = 0;
+    let processingCount = 0;
+    let errorCount = 0;
+
+    for (const item of state.items) {
+      if (item.status === 'done') {
+        doneCount += 1;
+        originalTotal += item.originalSize;
+        finalTotal += item.finalSize;
+      } else if (item.status === 'error') {
+        errorCount += 1;
+      } else {
+        processingCount += 1;
+        originalTotal += item.originalSize;
+      }
+    }
+
+    summaryCount.textContent = `${total} ${total === 1 ? 'file' : 'files'}`;
+
+    if (doneCount > 0) {
+      const doneOrig = state.items
+        .filter((i) => i.status === 'done')
+        .reduce((sum, i) => sum + i.originalSize, 0);
+      const doneFinal = state.items
+        .filter((i) => i.status === 'done')
+        .reduce((sum, i) => sum + i.finalSize, 0);
+      const { percent } = calculateSavings(doneOrig, doneFinal);
+
+      summarySizes.textContent = `${formatBytes(doneOrig)} → ${formatBytes(doneFinal)}`;
+      summarySaved.className = 'mono-value summary-saved';
+      if (percent > 0) {
+        summarySaved.textContent = `-${percent}% saved`;
+      } else if (percent < 0) {
+        summarySaved.textContent = `+${Math.abs(percent)}% larger`;
+        summarySaved.classList.add('is-larger');
+      } else {
+        summarySaved.textContent = '0% change';
+        summarySaved.classList.add('is-neutral');
+      }
+    } else {
+      summarySizes.textContent = formatBytes(originalTotal);
+      summarySaved.className = 'mono-value summary-saved is-neutral';
+      summarySaved.textContent = errorCount === total ? 'Failed' : 'Pending';
+    }
+
+    if (processingCount > 0) {
+      summaryProgress.hidden = false;
+      summaryProgress.textContent = `Processing ${doneCount + errorCount}/${total}...`;
+    } else {
+      summaryProgress.hidden = true;
+      summaryProgress.textContent = '';
+    }
+
+    downloadZipBtn.disabled = doneCount === 0 || state.isZipping;
+    const zipLabel = downloadZipBtn.querySelector('span');
+    if (zipLabel) {
+      zipLabel.textContent = state.isZipping ? 'Creating ZIP...' : 'Download All as ZIP';
+    }
+  }
+
+  function renderItemElement(item) {
+    const row = document.createElement('article');
+    row.className = 'queue-item';
+    row.dataset.id = String(item.id);
+    row.dataset.status = item.status;
+
+    // Thumbnail (clickable to open comparison modal once processed)
+    const thumbWrap = document.createElement('div');
+    thumbWrap.className = 'thumb-wrap';
+    if (item.thumbUrl) {
+      const thumbBtn = document.createElement('button');
+      thumbBtn.type = 'button';
+      thumbBtn.className = 'thumb-btn';
+      thumbBtn.disabled = item.status !== 'done' || !item.outputUrl;
+      thumbBtn.setAttribute('aria-label', `Compare ${item.originalName}`);
+      thumbBtn.title = item.status === 'done' ? 'Click to compare before & after' : item.originalName;
+      const img = document.createElement('img');
+      img.src = item.thumbUrl;
+      img.alt = item.originalName;
+      img.loading = 'lazy';
+      thumbBtn.appendChild(img);
+      thumbBtn.addEventListener('click', () => openCompareModal(item.id, thumbBtn));
+      thumbWrap.appendChild(thumbBtn);
+    } else {
+      const fallback = document.createElement('span');
+      fallback.className = 'thumb-fallback';
+      fallback.textContent = formatMimeLabel(item.inputMime);
+      thumbWrap.appendChild(fallback);
+    }
+
+    // Filename & dimensions/format metadata
+    const info = document.createElement('div');
+    info.className = 'item-info';
+
+    const nameEl = document.createElement('div');
+    nameEl.className = 'item-name';
+    nameEl.textContent = item.originalName;
+    nameEl.title = item.originalName;
+    info.appendChild(nameEl);
+
+    const meta = document.createElement('div');
+    meta.className = 'item-meta';
+
+    const parts = [];
+    if (item.srcWidth && item.srcHeight) {
+      if (item.targetWidth && item.targetHeight && (item.targetWidth !== item.srcWidth || item.targetHeight !== item.srcHeight)) {
+        parts.push(`${item.srcWidth}×${item.srcHeight} → ${item.targetWidth}×${item.targetHeight}`);
+      } else {
+        parts.push(`${item.srcWidth}×${item.srcHeight}`);
+      }
+    }
+    const outMime = item.outputMime || resolveOutputMime(item.inputMime, state.format);
+    if (item.inputMime !== outMime) {
+      parts.push(`${formatMimeLabel(item.inputMime)} → ${formatMimeLabel(outMime)}`);
+    } else {
+      parts.push(formatMimeLabel(item.inputMime));
+    }
+
+    parts.forEach((text, index) => {
+      if (index > 0) {
+        const sep = document.createElement('span');
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '·';
+        meta.appendChild(sep);
+      }
+      const span = document.createElement('span');
+      span.textContent = text;
+      meta.appendChild(span);
+    });
+    info.appendChild(meta);
+
+    if (item.status === 'error' && item.errorMessage) {
+      const errNote = document.createElement('div');
+      errNote.className = 'item-error-note';
+      errNote.textContent = item.errorMessage;
+      info.appendChild(errNote);
+    }
+
+    // Original / New sizes
+    const sizes = document.createElement('div');
+    sizes.className = 'item-sizes';
+
+    const origSpan = document.createElement('span');
+    origSpan.className = 'size-orig';
+    origSpan.textContent = formatBytes(item.originalSize);
+    sizes.appendChild(origSpan);
+
+    const newSpan = document.createElement('span');
+    newSpan.className = 'size-new';
+    newSpan.textContent = item.status === 'done' ? formatBytes(item.finalSize) : item.status === 'error' ? '—' : '...';
+    sizes.appendChild(newSpan);
+
+    if (item.status === 'done' && item.achievedQuality !== null && !item.keptOriginal) {
+      const qSpan = document.createElement('span');
+      qSpan.className = 'size-quality';
+      qSpan.textContent = item.autoDownscaled ? `Q ${item.achievedQuality}% · downscaled` : `Q ${item.achievedQuality}%`;
+      sizes.appendChild(qSpan);
+    }
+
+    // Status & delta
+    const statusCol = document.createElement('div');
+    statusCol.className = 'item-status';
+
+    const delta = document.createElement('span');
+    delta.className = 'delta-value';
+
+    if (item.status === 'done') {
+      const { percent } = calculateSavings(item.originalSize, item.finalSize);
+      if (item.keptOriginal) {
+        delta.textContent = '0%';
+        delta.classList.add('is-neutral');
+        statusCol.appendChild(delta);
+
+        const badge = document.createElement('span');
+        badge.className = 'optimal-badge';
+        badge.textContent = item.underLimit ? 'Already under limit' : 'Original kept (already optimal)';
+        statusCol.appendChild(badge);
+      } else {
+        if (percent > 0) {
+          delta.textContent = `-${percent}%`;
+          delta.classList.add('is-saved');
+        } else if (percent < 0) {
+          delta.textContent = `+${Math.abs(percent)}%`;
+          delta.classList.add('is-larger');
+        } else {
+          delta.textContent = '0%';
+          delta.classList.add('is-neutral');
+        }
+        statusCol.appendChild(delta);
+
+        if (item.convertedForSizeLimit) {
+          const convBadge = document.createElement('span');
+          convBadge.className = 'optimal-badge is-converted';
+          convBadge.textContent = 'Converted to WebP to meet KB limit';
+          statusCol.appendChild(convBadge);
+        }
+
+        if (item.limitExceeded) {
+          const warnBadge = document.createElement('span');
+          warnBadge.className = 'optimal-badge is-warning';
+          warnBadge.textContent = 'Smallest achievable size';
+          statusCol.appendChild(warnBadge);
+        }
+      }
+    } else if (item.status === 'error') {
+      delta.textContent = 'Error';
+      delta.classList.add('is-error');
+      statusCol.appendChild(delta);
+    } else {
+      delta.textContent = 'Processing';
+      delta.classList.add('is-pending');
+      statusCol.appendChild(delta);
+    }
+
+    // Actions
+    const actions = document.createElement('div');
+    actions.className = 'item-actions';
+
+    const compareBtn = document.createElement('button');
+    compareBtn.type = 'button';
+    compareBtn.className = 'row-compare';
+    compareBtn.disabled = item.status !== 'done' || !item.outputUrl;
+    compareBtn.setAttribute('aria-label', `Compare ${item.originalName}`);
+    compareBtn.title = 'Compare original and compressed';
+    compareBtn.appendChild(createCompareIcon());
+    const cmpText = document.createElement('span');
+    cmpText.textContent = 'Compare';
+    compareBtn.appendChild(cmpText);
+    compareBtn.addEventListener('click', () => openCompareModal(item.id, compareBtn));
+
+    const downloadBtn = document.createElement('button');
+    downloadBtn.type = 'button';
+    downloadBtn.className = 'row-download';
+    downloadBtn.disabled = item.status !== 'done' || !item.outputBlob;
+    downloadBtn.setAttribute('aria-label', `Download ${item.outputName || item.originalName}`);
+    downloadBtn.appendChild(createDownloadIcon());
+    const dlText = document.createElement('span');
+    dlText.textContent = 'Download';
+    downloadBtn.appendChild(dlText);
+    downloadBtn.addEventListener('click', () => {
+      if (item.outputBlob) {
+        triggerBlobDownload(item.outputBlob, item.outputName || item.originalName);
+      }
+    });
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'row-remove';
+    removeBtn.setAttribute('aria-label', `Remove ${item.originalName}`);
+    removeBtn.title = `Remove ${item.originalName}`;
+    removeBtn.appendChild(createCloseIcon());
+    removeBtn.addEventListener('click', () => removeItem(item.id));
+
+    actions.appendChild(compareBtn);
+    actions.appendChild(downloadBtn);
+    actions.appendChild(removeBtn);
+
+    row.appendChild(thumbWrap);
+    row.appendChild(info);
+    row.appendChild(sizes);
+    row.appendChild(statusCol);
+    row.appendChild(actions);
+
+    return row;
+  }
+
+  function renderQueue() {
+    const fragment = document.createDocumentFragment();
+    for (const item of state.items) {
+      fragment.appendChild(renderItemElement(item));
+    }
+    queueList.replaceChildren(fragment);
+    updateSummary();
+  }
+
+  function updateSingleRow(item) {
+    const existing = queueList.querySelector(`[data-id="${item.id}"]`);
+    if (existing) {
+      existing.replaceWith(renderItemElement(item));
+    } else {
+      queueList.appendChild(renderItemElement(item));
+    }
+    if (state.compareItemId === item.id && item.status === 'done' && !compareModal.hidden) {
+      populateCompareModal(item);
+    }
+    updateSummary();
+  }
+
+  function removeItem(id) {
+    if (state.compareItemId === id) {
+      closeCompareModal();
+    }
+    const index = state.items.findIndex((item) => item.id === id);
+    if (index === -1) return;
+    const [removed] = state.items.splice(index, 1);
+    revokeItemUrls(removed);
+    const el = queueList.querySelector(`[data-id="${id}"]`);
+    if (el) el.remove();
+    updateSummary();
+    if (state.items.length === 0) {
+      showNotice('');
+    }
+  }
+
+  function clearAll() {
+    closeCompareModal();
+    state.processingGen += 1;
+    for (const item of state.items) {
+      revokeItemUrls(item);
+    }
+    state.items = [];
+    queueList.replaceChildren();
+    showNotice('');
+    updateSummary();
+  }
+
+  function setCompareSplit(percent) {
+    const clamped = clampSplitPercent(percent);
+    state.compareSplit = clamped;
+    compareFrame.style.setProperty('--split', `${clamped}%`);
+    compareHandle.setAttribute('aria-valuenow', String(Math.round(clamped)));
+  }
+
+  function syncCompareZoomUI(item) {
+    const isActual = state.compareZoom === 'actual';
+    compareStage.classList.toggle('is-actual', isActual);
+    compareStage.classList.toggle('is-fit', !isActual);
+    zoomFitBtn.setAttribute('aria-checked', String(!isActual));
+    zoomActualBtn.setAttribute('aria-checked', String(isActual));
+
+    if (isActual && item && item.srcWidth && item.srcHeight) {
+      // Align compressed preview to original pixel dimensions for 1:1 artifact inspection
+      compareAfterImg.style.width = `${item.srcWidth}px`;
+      compareAfterImg.style.height = `${item.srcHeight}px`;
+    } else {
+      compareAfterImg.style.width = '';
+      compareAfterImg.style.height = '';
+    }
+  }
+
+  function setCompareZoom(zoomMode) {
+    state.compareZoom = zoomMode === 'actual' ? 'actual' : 'fit';
+    const item = state.items.find((i) => i.id === state.compareItemId) || null;
+    syncCompareZoomUI(item);
+  }
+
+  function populateCompareModal(item) {
+    compareTitle.textContent = item.originalName;
+    compareBeforeImg.src = item.thumbUrl || '';
+    compareAfterImg.src = item.outputUrl || item.thumbUrl || '';
+
+    const origDims = item.srcWidth && item.srcHeight ? `${item.srcWidth}×${item.srcHeight}` : '—';
+    const newDims = item.targetWidth && item.targetHeight ? `${item.targetWidth}×${item.targetHeight}` : origDims;
+    compareOrigMeta.textContent = `${formatMimeLabel(item.inputMime)} · ${origDims} · ${formatBytes(item.originalSize)}`;
+
+    const qNote = item.achievedQuality !== null && !item.keptOriginal ? ` · Q ${item.achievedQuality}%` : '';
+    compareNewMeta.textContent = `${formatMimeLabel(item.outputMime)} · ${newDims} · ${formatBytes(item.finalSize)}${qNote}`;
+
+    const { percent } = calculateSavings(item.originalSize, item.finalSize);
+    compareDelta.className = 'mono-value meta-delta';
+    if (item.keptOriginal) {
+      compareDelta.textContent = item.underLimit ? 'Already under limit' : 'Original kept';
+      compareDelta.classList.add('is-neutral');
+    } else if (percent > 0) {
+      compareDelta.textContent = `-${percent}% saved`;
+    } else if (percent < 0) {
+      compareDelta.textContent = `+${Math.abs(percent)}% larger`;
+      compareDelta.classList.add('is-larger');
+    } else {
+      compareDelta.textContent = '0% change';
+      compareDelta.classList.add('is-neutral');
+    }
+
+    syncCompareZoomUI(item);
+  }
+
+  function openCompareModal(itemId, triggerEl) {
+    const item = state.items.find((i) => i.id === itemId);
+    if (!item || item.status !== 'done' || !item.outputUrl) return;
+    state.compareItemId = item.id;
+    state.lastCompareTrigger = triggerEl || null;
+    state.compareZoom = 'fit';
+    setCompareSplit(50);
+    populateCompareModal(item);
+    compareModal.hidden = false;
+    document.body.classList.add('modal-open');
+    compareCloseBtn.focus();
+  }
+
+  function closeCompareModal() {
+    if (compareModal.hidden) return;
+    compareModal.hidden = true;
+    document.body.classList.remove('modal-open');
+    compareBeforeImg.removeAttribute('src');
+    compareAfterImg.removeAttribute('src');
+    compareAfterImg.style.width = '';
+    compareAfterImg.style.height = '';
+    state.compareItemId = null;
+    if (state.lastCompareTrigger && typeof state.lastCompareTrigger.focus === 'function') {
+      state.lastCompareTrigger.focus();
+    }
+    state.lastCompareTrigger = null;
+  }
+
+  function drawSourceToCanvas(source, width, height, outputMime) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable');
+    }
+    if (outputMime === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, width, height);
+    return canvas;
+  }
+
+  async function processItem(item, generation) {
+    const isExactSizeMode = state.mode === 'size' && state.targetKB !== null;
+    const targetBytes = isExactSizeMode ? state.targetKB * 1024 : null;
+
+    let decoded = null;
+    try {
+      decoded = await decodeImageFile(item.file);
+      if (generation !== state.processingGen) {
+        decoded.cleanup();
+        return;
+      }
+
+      if (!item.srcWidth || !item.srcHeight) {
+        item.srcWidth = decoded.width;
+        item.srcHeight = decoded.height;
+      }
+
+      const initialDims = computeTargetDimensions(
+        decoded.width,
+        decoded.height,
+        state.maxWidth,
+        state.maxHeight
+      );
+
+      let outputMime;
+      let convertedForSizeLimit = false;
+      let autoDownscaled = false;
+      let achievedQuality = null;
+      let keptOriginal = false;
+      let underLimit = false;
+      let limitExceeded = false;
+      let targetWidth = initialDims.width;
+      let targetHeight = initialDims.height;
+      let finalBlob = null;
+
+      if (isExactSizeMode) {
+        const desiredMime = resolveOutputMime(item.inputMime, state.format);
+        const dimensionsUnchanged = !initialDims.resized;
+        const formatUnchanged = desiredMime === item.inputMime;
+
+        // Already under limit check (keeps original untouched, including PNG already under KB limit)
+        if (item.originalSize <= targetBytes && formatUnchanged && dimensionsUnchanged) {
+          decoded.cleanup();
+          decoded = null;
+          outputMime = item.inputMime;
+          finalBlob = item.file;
+          keptOriginal = true;
+          underLimit = true;
+        } else {
+          const resolved = resolveExactSizeFormat(item.inputMime, state.format);
+          outputMime = resolved.outputMime;
+          convertedForSizeLimit = resolved.convertedForSizeLimit && item.inputMime === 'image/png';
+
+          let currentW = initialDims.width;
+          let currentH = initialDims.height;
+          let attempts = 0;
+          const maxDownscaleSteps = 12;
+
+          while (attempts <= maxDownscaleSteps) {
+            if (generation !== state.processingGen) {
+              decoded.cleanup();
+              return;
+            }
+            const canvas = drawSourceToCanvas(decoded.source, currentW, currentH, outputMime);
+            const searchResult = await searchQualityForTargetSize({
+              targetBytes,
+              encodeAtQuality: (q) => canvasToBlobAsync(canvas, outputMime, q),
+              minQuality: 0.05,
+              maxQuality: 1.0,
+              iterations: 8,
+              shouldAbort: () => generation !== state.processingGen,
+            });
+
+            if (searchResult.aborted || generation !== state.processingGen) {
+              decoded.cleanup();
+              return;
+            }
+
+            finalBlob = searchResult.blob;
+            achievedQuality = Math.round(searchResult.quality * 100);
+            targetWidth = currentW;
+            targetHeight = currentH;
+
+            if (searchResult.fitted) {
+              break;
+            }
+
+            const nextDims = computeDownscaledDimensions(currentW, currentH, 0.85, 16);
+            if (!nextDims.changed || attempts === maxDownscaleSteps) {
+              limitExceeded = true;
+              break;
+            }
+            currentW = nextDims.width;
+            currentH = nextDims.height;
+            autoDownscaled = true;
+            attempts += 1;
+          }
+
+          decoded.cleanup();
+          decoded = null;
+        }
+      } else {
+        outputMime = resolveOutputMime(item.inputMime, state.format);
+        const qualityRatio = Math.max(0.01, Math.min(1, state.quality / 100));
+        const canvas = drawSourceToCanvas(decoded.source, targetWidth, targetHeight, outputMime);
+        decoded.cleanup();
+        decoded = null;
+
+        const encodedBlob = await canvasToBlobAsync(canvas, outputMime, qualityRatio);
+        if (generation !== state.processingGen) {
+          return;
+        }
+
+        const evaluation = evaluateCompressionResult({
+          originalSize: item.originalSize,
+          encodedSize: encodedBlob.size,
+          inputMime: item.inputMime,
+          outputMime,
+          srcWidth: item.srcWidth || targetWidth,
+          srcHeight: item.srcHeight || targetHeight,
+          targetWidth,
+          targetHeight,
+        });
+
+        finalBlob = evaluation.keepOriginal ? item.file : encodedBlob;
+        keptOriginal = evaluation.keepOriginal;
+      }
+
+      const finalName = buildOutputFilename(
+        item.originalName,
+        outputMime,
+        item.inputMime,
+        keptOriginal
+      );
+
+      if (item.outputUrl) {
+        URL.revokeObjectURL(item.outputUrl);
+      }
+
+      item.targetWidth = targetWidth;
+      item.targetHeight = targetHeight;
+      item.outputMime = outputMime;
+      item.outputBlob = finalBlob;
+      item.outputUrl = URL.createObjectURL(finalBlob);
+      item.outputName = finalName;
+      item.finalSize = finalBlob.size;
+      item.keptOriginal = keptOriginal;
+      item.underLimit = underLimit;
+      item.convertedForSizeLimit = convertedForSizeLimit;
+      item.autoDownscaled = autoDownscaled;
+      item.achievedQuality = achievedQuality;
+      item.limitExceeded = limitExceeded;
+      item.status = 'done';
+      item.errorMessage = '';
+
+      updateSingleRow(item);
+    } catch (err) {
+      if (decoded) decoded.cleanup();
+      if (generation !== state.processingGen) return;
+      item.status = 'error';
+      item.errorMessage = err instanceof Error ? err.message : 'Processing failed';
+      item.outputBlob = null;
+      item.finalSize = 0;
+      item.keptOriginal = false;
+      item.underLimit = false;
+      item.convertedForSizeLimit = false;
+      item.autoDownscaled = false;
+      item.achievedQuality = null;
+      item.limitExceeded = false;
+      updateSingleRow(item);
+    }
+  }
+
+  async function processQueue(itemsToProcess) {
+    const generation = state.processingGen;
+    for (const item of itemsToProcess) {
+      if (generation !== state.processingGen) return;
+      if (!state.items.includes(item)) continue;
+      await processItem(item, generation);
+      // Yield to browser paint loop between items for responsive large batches
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  function reprocessAll() {
+    if (state.items.length === 0) return;
+    state.processingGen += 1;
+    for (const item of state.items) {
+      if (item.outputUrl) {
+        URL.revokeObjectURL(item.outputUrl);
+        item.outputUrl = null;
+      }
+      item.outputBlob = null;
+      item.status = 'pending';
+      item.keptOriginal = false;
+      item.underLimit = false;
+      item.convertedForSizeLimit = false;
+      item.autoDownscaled = false;
+      item.achievedQuality = null;
+      item.limitExceeded = false;
+      item.errorMessage = '';
+    }
+    renderQueue();
+    processQueue([...state.items]);
+  }
+
+  function addFiles(rawFiles) {
+    const fileList = Array.from(rawFiles || []);
+    if (fileList.length === 0) return;
+
+    const accepted = [];
+    let skippedCount = 0;
+
+    for (const file of fileList) {
+      const mime = detectImageMime(file);
+      if (!mime) {
+        skippedCount += 1;
+        continue;
+      }
+      const item = {
+        id: state.nextId++,
+        file,
+        originalName: file.name,
+        inputMime: mime,
+        outputMime: resolveOutputMime(mime, state.format),
+        originalSize: file.size,
+        finalSize: 0,
+        srcWidth: 0,
+        srcHeight: 0,
+        targetWidth: 0,
+        targetHeight: 0,
+        thumbUrl: URL.createObjectURL(file),
+        outputUrl: null,
+        outputBlob: null,
+        outputName: file.name,
+        keptOriginal: false,
+        underLimit: false,
+        convertedForSizeLimit: false,
+        autoDownscaled: false,
+        achievedQuality: null,
+        limitExceeded: false,
+        status: 'pending',
+        errorMessage: '',
+      };
+      state.items.push(item);
+      accepted.push(item);
+    }
+
+    if (skippedCount > 0) {
+      showNotice(
+        `Skipped ${skippedCount} unsupported ${skippedCount === 1 ? 'file' : 'files'}. Only JPG, PNG, and WebP images are supported.`,
+        'warning'
+      );
+    } else {
+      showNotice('');
+    }
+
+    if (accepted.length === 0) return;
+
+    renderQueue();
+    processQueue(accepted);
+  }
+
+  async function downloadAllAsZip() {
+    const readyItems = state.items.filter((item) => item.status === 'done' && item.outputBlob);
+    if (readyItems.length === 0 || state.isZipping) return;
+
+    const JSZipCtor = window.JSZip;
+    if (typeof JSZipCtor !== 'function') {
+      showNotice(
+        'JSZip failed to load from CDN. Check your internet connection or download files individually.',
+        'error'
+      );
+      return;
+    }
+
+    state.isZipping = true;
+    updateSummary();
+
+    try {
+      const zip = new JSZipCtor();
+      const usedNames = new Set();
+      for (const item of readyItems) {
+        const safeName = deduplicateFilename(item.outputName || item.originalName, usedNames);
+        zip.file(safeName, item.outputBlob);
+      }
+      const zipBlob = await zip.generateAsync({
+        type: 'blob',
+        compression: 'STORE',
+      });
+      triggerBlobDownload(zipBlob, 'tinybatch-compressed.zip');
+    } catch (err) {
+      showNotice(
+        `Could not create ZIP archive: ${err instanceof Error ? err.message : 'Unknown error'}`,
+        'error'
+      );
+    } finally {
+      state.isZipping = false;
+      updateSummary();
+    }
+  }
+
+  function updateQualityHint() {
+    if (state.format === 'image/png') {
+      qualityHint.textContent = 'Lossless PNG ignores quality (applies to JPEG/WebP)';
+      sizeHint.textContent = 'Oversized PNGs auto-convert to WebP to meet KB limit';
+    } else if (state.format === 'original') {
+      qualityHint.textContent = 'Applies to JPEG and WebP encoding';
+      sizeHint.textContent = 'Finds highest quality under limit; oversized PNGs use WebP';
+    } else {
+      qualityHint.textContent = 'Applies to JPEG and WebP encoding';
+      sizeHint.textContent = 'Finds highest quality under limit; downscales if needed';
+    }
+  }
+
+  function syncPresetButtons() {
+    presetButtons.forEach((btn) => {
+      const kb = Number(btn.dataset.kb);
+      btn.classList.toggle('is-active', state.targetKB === kb);
+    });
+  }
+
+  function setCompressionMode(nextMode) {
+    const resolved = nextMode === 'size' ? 'size' : 'quality';
+    if (resolved === state.mode) return;
+    state.mode = resolved;
+    modeQualityBtn.setAttribute('aria-checked', String(resolved === 'quality'));
+    modeSizeBtn.setAttribute('aria-checked', String(resolved === 'size'));
+    qualityModePanel.hidden = resolved !== 'quality';
+    sizeModePanel.hidden = resolved !== 'size';
+    updateQualityHint();
+    reprocessAll();
+  }
+
+  // Event listeners
+  themeToggle.addEventListener('click', () => {
+    const current = root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    applyTheme(current === 'dark' ? 'light' : 'dark');
+  });
+
+  selectFilesBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    fileInput.click();
+  });
+
+  selectFolderBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    folderInput.click();
+  });
+
+  dropZone.addEventListener('click', () => {
+    fileInput.click();
+  });
+
+  dropZone.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      fileInput.click();
+    }
+  });
+
+  fileInput.addEventListener('change', () => {
+    addFiles(fileInput.files);
+    fileInput.value = '';
+  });
+
+  folderInput.addEventListener('change', () => {
+    addFiles(folderInput.files);
+    folderInput.value = '';
+  });
+
+  ['dragenter', 'dragover'].forEach((evtName) => {
+    dropZone.addEventListener(evtName, (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      dropZone.classList.add('is-dragover');
+    });
+  });
+
+  ['dragleave', 'drop'].forEach((evtName) => {
+    dropZone.addEventListener(evtName, (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (evtName === 'dragleave' && dropZone.contains(event.relatedTarget)) {
+        return;
+      }
+      dropZone.classList.remove('is-dragover');
+    });
+  });
+
+  dropZone.addEventListener('drop', async (event) => {
+    if (!event.dataTransfer) return;
+    const files = await readFilesFromDataTransfer(event.dataTransfer);
+    addFiles(files);
+  });
+
+  modeQualityBtn.addEventListener('click', () => setCompressionMode('quality'));
+  modeSizeBtn.addEventListener('click', () => setCompressionMode('size'));
+
+  qualitySlider.addEventListener('input', () => {
+    const value = Number(qualitySlider.value);
+    state.quality = value;
+    qualityValue.textContent = `${value}%`;
+  });
+
+  qualitySlider.addEventListener('change', () => {
+    reprocessAll();
+  });
+
+  function applyTargetKB(rawValue, immediate = false) {
+    clearTimeout(state.sizeTimer);
+    const run = () => {
+      const nextKB = parseTargetSizeKB(rawValue);
+      if (nextKB === null) return;
+      const changed = nextKB !== state.targetKB;
+      state.targetKB = nextKB;
+      syncPresetButtons();
+      if (changed && state.mode === 'size') {
+        reprocessAll();
+      }
+    };
+    if (immediate) {
+      run();
+    } else {
+      state.sizeTimer = setTimeout(run, 260);
+    }
+  }
+
+  targetSizeInput.addEventListener('input', () => {
+    applyTargetKB(targetSizeInput.value, false);
+  });
+
+  targetSizeInput.addEventListener('change', () => {
+    applyTargetKB(targetSizeInput.value, true);
+  });
+
+  presetButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kb = Number(btn.dataset.kb);
+      if (!Number.isFinite(kb) || kb <= 0) return;
+      targetSizeInput.value = String(kb);
+      applyTargetKB(kb, true);
+    });
+  });
+
+  syncPresetButtons();
+
+  formatButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextFormat = btn.dataset.format || 'original';
+      if (nextFormat === state.format) return;
+      state.format = nextFormat;
+      formatButtons.forEach((other) => {
+        other.setAttribute('aria-checked', String(other === btn));
+      });
+      updateQualityHint();
+      reprocessAll();
+    });
+  });
+
+  function scheduleDimensionReprocess() {
+    clearTimeout(state.resizeTimer);
+    state.resizeTimer = setTimeout(() => {
+      const nextW = parseDimensionLimit(maxWidthInput.value);
+      const nextH = parseDimensionLimit(maxHeightInput.value);
+      if (nextW === state.maxWidth && nextH === state.maxHeight) return;
+      state.maxWidth = nextW;
+      state.maxHeight = nextH;
+      reprocessAll();
+    }, 220);
+  }
+
+  maxWidthInput.addEventListener('input', scheduleDimensionReprocess);
+  maxHeightInput.addEventListener('input', scheduleDimensionReprocess);
+  maxWidthInput.addEventListener('change', scheduleDimensionReprocess);
+  maxHeightInput.addEventListener('change', scheduleDimensionReprocess);
+
+  viewListBtn.addEventListener('click', () => applyView('list'));
+  viewGridBtn.addEventListener('click', () => applyView('grid'));
+  clearAllBtn.addEventListener('click', clearAll);
+  downloadZipBtn.addEventListener('click', downloadAllAsZip);
+
+  // Comparison modal interactions (mouse, touch, keyboard, Escape, backdrop)
+  zoomFitBtn.addEventListener('click', () => setCompareZoom('fit'));
+  zoomActualBtn.addEventListener('click', () => setCompareZoom('actual'));
+  compareCloseBtn.addEventListener('click', closeCompareModal);
+  compareModal.addEventListener('click', (event) => {
+    if (event.target === compareModal) {
+      closeCompareModal();
+    }
+  });
+
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !compareModal.hidden) {
+      closeCompareModal();
+    }
+  });
+
+  let isDraggingSplit = false;
+  function updateSplitFromClientX(clientX) {
+    const rect = compareFrame.getBoundingClientRect();
+    if (!rect.width) return;
+    const percent = ((clientX - rect.left) / rect.width) * 100;
+    setCompareSplit(percent);
+  }
+
+  compareFrame.addEventListener('pointerdown', (event) => {
+    if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') {
+      return;
+    }
+    isDraggingSplit = true;
+    compareFrame.setPointerCapture(event.pointerId);
+    updateSplitFromClientX(event.clientX);
+  });
+
+  compareFrame.addEventListener('pointermove', (event) => {
+    if (!isDraggingSplit) return;
+    updateSplitFromClientX(event.clientX);
+  });
+
+  function stopSplitDrag(event) {
+    if (!isDraggingSplit) return;
+    isDraggingSplit = false;
+    if (event && event.pointerId !== undefined && compareFrame.hasPointerCapture(event.pointerId)) {
+      compareFrame.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  compareFrame.addEventListener('pointerup', stopSplitDrag);
+  compareFrame.addEventListener('pointercancel', stopSplitDrag);
+
+  compareHandle.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setCompareSplit(state.compareSplit - (event.shiftKey ? 10 : 2));
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setCompareSplit(state.compareSplit + (event.shiftKey ? 10 : 2));
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setCompareSplit(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setCompareSplit(100);
+    }
+  });
+
+  // Global clipboard paste support (Ctrl+V / Cmd+V)
+  window.addEventListener('paste', (event) => {
+    if (!event.clipboardData) return;
+
+    const extracted = [];
+    const items = Array.from(event.clipboardData.items || []);
+    for (const entry of items) {
+      if (entry.kind === 'file' && entry.type.startsWith('image/')) {
+        const blob = entry.getAsFile();
+        if (blob) extracted.push(blob);
+      }
+    }
+
+    if (extracted.length === 0) {
+      const files = Array.from(event.clipboardData.files || []);
+      for (const file of files) {
+        if (detectImageMime(file)) {
+          extracted.push(file);
+        }
+      }
+    }
+
+    if (extracted.length === 0) return;
+
+    event.preventDefault();
+    const namedFiles = [];
+    const supportedNames = [];
+
+    for (const blob of extracted) {
+      const mime = detectImageMime(blob);
+      if (!mime) continue;
+      state.pastedCount += 1;
+      const filename = buildPastedFilename(mime, state.pastedCount);
+      const wrapped = new File([blob], filename, { type: mime, lastModified: Date.now() });
+      namedFiles.push(wrapped);
+      supportedNames.push(filename);
+    }
+
+    if (namedFiles.length > 0) {
+      addFiles(namedFiles);
+      const msg =
+        namedFiles.length === 1
+          ? `Added pasted image: ${supportedNames[0]}`
+          : `Added ${namedFiles.length} pasted images from clipboard`;
+      showNotice(msg, 'info');
+    }
+  });
+
+  // Revoke object URLs when leaving the page
+  window.addEventListener('beforeunload', () => {
+    for (const item of state.items) {
+      revokeItemUrls(item);
+    }
+  });
+
+  updateQualityHint();
+  updateSummary();
+}
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initApp);
+  } else {
+    initApp();
+  }
+}

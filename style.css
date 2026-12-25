@@ -921,13 +921,15 @@ html[data-theme='light'] .seg-btn[aria-checked='true'] {
   color: var(--text);
 }
 
-#naming-toggle-btn[aria-expanded='true'] {
+#naming-toggle-btn[aria-expanded='true'],
+#srcset-toggle-btn[aria-expanded='true'],
+#srcset-toggle-btn[data-active='true'] {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--text);
 }
 
-/* Batch Filename Pattern Bar */
+/* Batch Filename Pattern & srcset Bars */
 .naming-bar {
   display: flex;
   flex-direction: column;
@@ -948,6 +950,37 @@ html[data-theme='light'] .seg-btn[aria-checked='true'] {
 .naming-input-field {
   flex: 1 1 220px;
   height: 32px;
+}
+
+.srcset-input-field {
+  flex: 1 1 190px;
+  height: 32px;
+}
+
+.srcset-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+  padding-right: 4px;
+}
+
+.srcset-toggle-label input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.srcset-toggle-label code {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 .naming-tokens,

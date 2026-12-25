@@ -91,7 +91,7 @@
             id="file-input"
             class="visually-hidden-input"
             type="file"
-            accept="image/jpeg,image/png,image/webp"
+            accept="image/jpeg,image/png,image/webp,image/avif,image/svg+xml,.avif,.svg"
             multiple
             tabindex="-1"
             aria-hidden="true"
@@ -114,7 +114,7 @@
             </svg>
             <div class="drop-copy">
               <p class="drop-title">Drop images or folders here</p>
-              <p class="drop-meta">JPG, PNG, WebP <span aria-hidden="true">·</span> Unlimited batch size <span aria-hidden="true">·</span> or paste with Ctrl+V</p>
+              <p class="drop-meta">JPG, PNG, WebP, AVIF, SVG <span aria-hidden="true">·</span> Unlimited batch size <span aria-hidden="true">·</span> or paste with Ctrl+V</p>
             </div>
             <div class="drop-actions">
               <button id="select-files-btn" type="button" class="btn btn-primary">
@@ -209,6 +209,9 @@
               <button type="button" class="seg-btn" role="radio" aria-checked="false" data-format="image/webp">
                 WebP
               </button>
+              <button id="format-avif-btn" type="button" class="seg-btn" role="radio" aria-checked="false" data-format="image/avif" hidden>
+                AVIF
+              </button>
               <button type="button" class="seg-btn" role="radio" aria-checked="false" data-format="image/jpeg">
                 JPEG
               </button>
@@ -288,7 +291,7 @@
           <div id="queue-empty" class="queue-empty">
             <p class="queue-empty-title">Queue is empty</p>
             <p class="queue-empty-sub">
-              Add one or more JPG, PNG, or WebP files above to inspect sizes, adjust settings, and download compressed results.
+              Add one or more JPG, PNG, WebP, AVIF, or SVG files above to inspect sizes, adjust settings, and download compressed results.
             </p>
           </div>
 
@@ -351,6 +354,21 @@
                 </svg>
                 <span>Naming</span>
               </button>
+              <button
+                id="srcset-toggle-btn"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-expanded="false"
+                aria-controls="srcset-bar"
+                data-active="false"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <path d="M9 3v18" />
+                  <path d="M15 3v18" />
+                </svg>
+                <span>srcset</span>
+              </button>
               <button id="clear-all-btn" type="button" class="btn btn-secondary btn-sm">
                 Clear All
               </button>
@@ -391,6 +409,32 @@
               </div>
             </div>
             <p id="naming-preview" class="naming-preview mono-value">photo.jpg → photo.jpg</p>
+          </div>
+
+          <div id="srcset-bar" class="naming-bar srcset-bar" hidden>
+            <div class="naming-row">
+              <label class="srcset-toggle-label">
+                <input id="srcset-enable-toggle" type="checkbox" />
+                <span>Multi-width ZIP + <code>srcset.txt</code></span>
+              </label>
+              <label class="dim-field srcset-input-field">
+                <span class="dim-prefix">Widths</span>
+                <input
+                  id="srcset-widths-input"
+                  type="text"
+                  value="480, 960, 1600"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Comma-separated srcset target widths in pixels"
+                />
+                <span class="dim-unit">px</span>
+              </label>
+              <div class="naming-presets" role="group" aria-label="srcset width presets">
+                <button type="button" class="preset-btn srcset-preset-btn" data-srcset-preset="480, 960, 1600">480, 960, 1600</button>
+                <button type="button" class="preset-btn srcset-preset-btn" data-srcset-preset="400, 800, 1200, 1920">400, 800, 1200, 1920</button>
+              </div>
+            </div>
+            <p id="srcset-preview" class="naming-preview mono-value">photo.jpg → photo-480w.jpg, photo-960w.jpg, photo-1600w.jpg + srcset.txt</p>
           </div>
 
           <div id="queue-list" class="queue-list view-list" data-testid="queue-list" hidden></div>

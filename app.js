@@ -3,25 +3,37 @@
  * Pure ES6 JavaScript using native HTML5 Canvas API and JSZip.
  */
 
-export const SUPPORTED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+export const SUPPORTED_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/avif',
+  'image/svg+xml',
+]);
 
 const EXT_TO_MIME = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   png: 'image/png',
   webp: 'image/webp',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
 };
 
 const MIME_TO_EXT = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
+  'image/avif': 'avif',
+  'image/svg+xml': 'svg',
 };
 
 const MIME_TO_LABEL = {
   'image/jpeg': 'JPEG',
   'image/png': 'PNG',
   'image/webp': 'WebP',
+  'image/avif': 'AVIF',
+  'image/svg+xml': 'SVG',
 };
 
 const THEME_STORAGE_KEY = 'tinybatch-theme';
@@ -38,9 +50,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
   resizeMode: 'fit',
   padFill: 'white',
   filenamePattern: '{name}',
+  srcsetEnabled: false,
+  srcsetWidths: '480, 960, 1600',
 });
 
-const ALLOWED_FORMATS = new Set(['original', 'image/webp', 'image/jpeg', 'image/png']);
+const ALLOWED_FORMATS = new Set(['original', 'image/webp', 'image/avif', 'image/jpeg', 'image/png']);
+const ALLOWED_OUTPUT_MIMES = new Set(['image/webp', 'image/avif', 'image/jpeg', 'image/png']);
 const ALLOWED_RESIZE_MODES = new Set(['fit', 'crop', 'pad']);
 const ALLOWED_PAD_FILLS = new Set(['white', 'transparent', 'black']);
 
@@ -100,6 +115,10 @@ export function normalizeStoredSettings(raw) {
   const rawPattern =
     typeof src.filenamePattern === 'string' ? src.filenamePattern.trim().slice(0, 120) : '';
   const filenamePattern = rawPattern || DEFAULT_SETTINGS.filenamePattern;
+  const srcsetEnabled = Boolean(src.srcsetEnabled);
+  const rawWidths =
+    typeof src.srcsetWidths === 'string' ? src.srcsetWidths.trim().slice(0, 120) : '';
+  const srcsetWidths = rawWidths || DEFAULT_SETTINGS.srcsetWidths;
   return {
     mode,
     quality,
@@ -110,6 +129,8 @@ export function normalizeStoredSettings(raw) {
     resizeMode,
     padFill,
     filenamePattern,
+    srcsetEnabled,
+    srcsetWidths,
   };
 }
 
@@ -128,7 +149,9 @@ export function settingsDifferFromDefaults(settings) {
     settings.resizeMode !== DEFAULT_SETTINGS.resizeMode ||
     settings.padFill !== DEFAULT_SETTINGS.padFill ||
     (settings.filenamePattern || DEFAULT_SETTINGS.filenamePattern) !==
-      DEFAULT_SETTINGS.filenamePattern
+      DEFAULT_SETTINGS.filenamePattern ||
+    Boolean(settings.srcsetEnabled) !== DEFAULT_SETTINGS.srcsetEnabled ||
+    (settings.srcsetWidths || DEFAULT_SETTINGS.srcsetWidths) !== DEFAULT_SETTINGS.srcsetWidths
   );
 }
 
@@ -166,11 +189,21 @@ export function detectImageMime(file) {
 }
 
 /**
- * Resolve desired output MIME type given input MIME and user format setting.
+ * Resolve desired output MIME type given input MIME, format setting, and AVIF capability.
+ * Canvas cannot encode SVG, so SVG in Keep Original defaults to lossless PNG.
  */
-export function resolveOutputMime(inputMime, formatSetting) {
-  if (formatSetting === 'original' || !SUPPORTED_MIMES.has(formatSetting)) {
-    return SUPPORTED_MIMES.has(inputMime) ? inputMime : 'image/jpeg';
+export function resolveOutputMime(inputMime, formatSetting, avifSupported = true) {
+  if (formatSetting === 'image/avif' && !avifSupported) {
+    return 'image/webp';
+  }
+  if (formatSetting === 'original' || !ALLOWED_OUTPUT_MIMES.has(formatSetting)) {
+    if (inputMime === 'image/svg+xml') {
+      return 'image/png';
+    }
+    if (inputMime === 'image/avif' && !avifSupported) {
+      return 'image/webp';
+    }
+    return ALLOWED_OUTPUT_MIMES.has(inputMime) ? inputMime : 'image/jpeg';
   }
   return formatSetting;
 }
@@ -190,24 +223,44 @@ export function parseDimensionLimit(rawValue) {
 }
 
 /**
- * Compute target width/height preserving aspect ratio without ever upscaling.
+ * Compute target width/height preserving aspect ratio.
+ * Never upscales raster images unless allowUpscale is true (e.g. vector SVG).
  */
-export function computeTargetDimensions(srcWidth, srcHeight, maxWidth, maxHeight) {
+export function computeTargetDimensions(
+  srcWidth,
+  srcHeight,
+  maxWidth,
+  maxHeight,
+  allowUpscale = false
+) {
   const safeW = Math.max(1, Math.round(srcWidth));
   const safeH = Math.max(1, Math.round(srcHeight));
   const limitW = parseDimensionLimit(maxWidth);
   const limitH = parseDimensionLimit(maxHeight);
 
-  let scale = 1;
-  if (limitW !== null && safeW > limitW) {
-    scale = Math.min(scale, limitW / safeW);
-  }
-  if (limitH !== null && safeH > limitH) {
-    scale = Math.min(scale, limitH / safeH);
+  if (limitW === null && limitH === null) {
+    return { width: safeW, height: safeH, resized: false };
   }
 
-  if (scale >= 1) {
-    return { width: safeW, height: safeH, resized: false };
+  let scale = 1;
+  if (allowUpscale) {
+    if (limitW !== null && limitH !== null) {
+      scale = Math.min(limitW / safeW, limitH / safeH);
+    } else if (limitW !== null) {
+      scale = limitW / safeW;
+    } else if (limitH !== null) {
+      scale = limitH / safeH;
+    }
+  } else {
+    if (limitW !== null && safeW > limitW) {
+      scale = Math.min(scale, limitW / safeW);
+    }
+    if (limitH !== null && safeH > limitH) {
+      scale = Math.min(scale, limitH / safeH);
+    }
+    if (scale >= 1) {
+      return { width: safeW, height: safeH, resized: false };
+    }
   }
 
   const width = Math.max(1, Math.round(safeW * scale));
@@ -224,7 +277,8 @@ export function computeResizeLayout(
   srcHeight,
   maxWidth,
   maxHeight,
-  resizeMode = 'fit'
+  resizeMode = 'fit',
+  allowUpscale = false
 ) {
   const safeW = Math.max(1, Math.round(srcWidth));
   const safeH = Math.max(1, Math.round(srcHeight));
@@ -273,7 +327,9 @@ export function computeResizeLayout(
   }
 
   if (limitW !== null && limitH !== null && mode === 'pad') {
-    const scale = Math.min(1, limitW / safeW, limitH / safeH);
+    const scale = allowUpscale
+      ? Math.min(limitW / safeW, limitH / safeH)
+      : Math.min(1, limitW / safeW, limitH / safeH);
     const dw = Math.max(1, Math.round(safeW * scale));
     const dh = Math.max(1, Math.round(safeH * scale));
     const dx = Math.round((limitW - dw) / 2);
@@ -296,7 +352,7 @@ export function computeResizeLayout(
     };
   }
 
-  const fit = computeTargetDimensions(safeW, safeH, limitW, limitH);
+  const fit = computeTargetDimensions(safeW, safeH, limitW, limitH, allowUpscale);
   return {
     width: fit.width,
     height: fit.height,
@@ -472,8 +528,8 @@ export function computeDownscaledDimensions(width, height, factor = 0.85, minSid
  * Determine output MIME type in Exact Size Mode, automatically converting PNG to WebP
  * because native Canvas PNG encoding ignores the quality parameter.
  */
-export function resolveExactSizeFormat(inputMime, formatSetting) {
-  const desired = resolveOutputMime(inputMime, formatSetting);
+export function resolveExactSizeFormat(inputMime, formatSetting, avifSupported = true) {
+  const desired = resolveOutputMime(inputMime, formatSetting, avifSupported);
   if (desired === 'image/png') {
     return { outputMime: 'image/webp', convertedForSizeLimit: true };
   }
@@ -546,6 +602,201 @@ export function buildPastedFilename(mime, index) {
 export function clampSplitPercent(value) {
   if (!Number.isFinite(value)) return 50;
   return Math.max(0, Math.min(100, value));
+}
+
+function parseSvgLength(rawValue) {
+  if (!rawValue || typeof rawValue !== 'string') return null;
+  const trimmed = rawValue.trim();
+  if (!trimmed || trimmed.endsWith('%')) return null;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|pt|pc|in|cm|mm)?$/i.exec(trimmed);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = (match[2] || 'px').toLowerCase();
+  const unitScale = {
+    px: 1,
+    pt: 96 / 72,
+    pc: 16,
+    in: 96,
+    cm: 96 / 2.54,
+    mm: 96 / 25.4,
+  };
+  return num * (unitScale[unit] || 1);
+}
+
+function extractTagAttr(attrText, attrName) {
+  const regex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const match = regex.exec(attrText);
+  if (!match) return null;
+  return match[1] !== undefined ? match[1] : match[2];
+}
+
+/**
+ * Parse intrinsic dimensions and viewBox metadata from raw SVG markup.
+ */
+export function parseSvgMetadata(svgText) {
+  const fallback = { width: 300, height: 150, viewBox: null };
+  if (!svgText || typeof svgText !== 'string') return fallback;
+  const openTagMatch = /<svg\b([^>]*)>/i.exec(svgText);
+  if (!openTagMatch) return fallback;
+
+  const attrs = openTagMatch[1] || '';
+  const rawW = extractTagAttr(attrs, 'width');
+  const rawH = extractTagAttr(attrs, 'height');
+  const rawViewBox = extractTagAttr(attrs, 'viewBox');
+
+  let viewBox = null;
+  if (rawViewBox) {
+    const parts = rawViewBox
+      .trim()
+      .split(/[\s,]+/)
+      .map((n) => Number(n));
+    if (
+      parts.length === 4 &&
+      parts.every((n) => Number.isFinite(n)) &&
+      parts[2] > 0 &&
+      parts[3] > 0
+    ) {
+      viewBox = { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
+    }
+  }
+
+  const parsedW = parseSvgLength(rawW);
+  const parsedH = parseSvgLength(rawH);
+
+  let width = parsedW;
+  let height = parsedH;
+
+  if (width !== null && height !== null) {
+    // Use explicit intrinsic dimensions
+  } else if (viewBox) {
+    if (width !== null) {
+      height = width * (viewBox.height / viewBox.width);
+    } else if (height !== null) {
+      width = height * (viewBox.width / viewBox.height);
+    } else {
+      width = viewBox.width;
+      height = viewBox.height;
+    }
+  } else if (width !== null) {
+    height = width * 0.5;
+  } else if (height !== null) {
+    width = height * 2;
+  } else {
+    width = 300;
+    height = 150;
+  }
+
+  return {
+    width: Math.max(1, Math.min(16384, Math.round(width))),
+    height: Math.max(1, Math.min(16384, Math.round(height))),
+    viewBox,
+  };
+}
+
+/**
+ * Rewrite root <svg> width/height (and synthesize viewBox/xmlns if missing) so
+ * rasterizing at any scale produces crisp vector output without bitmap blur.
+ */
+export function buildSizedSvgMarkup(svgText, targetWidth, targetHeight, intrinsicMeta = null) {
+  const meta = intrinsicMeta || parseSvgMetadata(svgText);
+  const safeW = Math.max(1, Math.round(targetWidth));
+  const safeH = Math.max(1, Math.round(targetHeight));
+  return String(svgText || '').replace(/<svg\b([^>]*)>/i, (_full, rawAttrs) => {
+    let attrs = rawAttrs || '';
+    attrs = attrs.replace(/\s+\bwidth\s*=\s*(?:"[^"]*"|'[^']*')/gi, '');
+    attrs = attrs.replace(/\s+\bheight\s*=\s*(?:"[^"]*"|'[^']*')/gi, '');
+    if (!/\bxmlns\s*=/i.test(attrs)) {
+      attrs += ' xmlns="http://www.w3.org/2000/svg"';
+    }
+    if (!/\bviewBox\s*=/i.test(attrs)) {
+      attrs += ` viewBox="0 0 ${meta.width} ${meta.height}"`;
+    }
+    return `<svg${attrs} width="${safeW}" height="${safeH}">`;
+  });
+}
+
+/**
+ * Parse comma/space-separated srcset width integers, sorted ascending and deduplicated.
+ */
+export function parseSrcsetWidths(rawInput) {
+  if (!rawInput || typeof rawInput !== 'string') {
+    return [480, 960, 1600];
+  }
+  const seen = new Set();
+  for (const token of rawInput.split(/[\s,;]+/)) {
+    if (!token) continue;
+    const parsed = Number(token.replace(/px$/i, ''));
+    if (!Number.isFinite(parsed) || parsed <= 0) continue;
+    const clamped = Math.max(16, Math.min(16384, Math.round(parsed)));
+    seen.add(clamped);
+  }
+  if (seen.size === 0) {
+    return [480, 960, 1600];
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+/**
+ * Select target srcset widths for an image without ever upscaling raster sources.
+ */
+export function selectSrcsetWidthsForItem(requestedWidths, srcWidth, isSvg = false) {
+  const safeSrcW = Math.max(1, Math.round(srcWidth || 1));
+  const clean = Array.isArray(requestedWidths) && requestedWidths.length > 0
+    ? requestedWidths
+    : [480, 960, 1600];
+  if (isSvg) {
+    return [...clean];
+  }
+  const allowed = clean.filter((w) => w <= safeSrcW);
+  return allowed.length > 0 ? allowed : [safeSrcW];
+}
+
+/**
+ * Build an individual width-suffixed filename for srcset ZIP export (e.g. hero-480w.webp).
+ */
+export function buildSrcsetVariantFilename(
+  originalName,
+  variantWidth,
+  outputMime,
+  originalMime,
+  options = {}
+) {
+  const baseFormatted = buildOutputFilename(originalName, outputMime, originalMime, false, options);
+  const dotIdx = baseFormatted.lastIndexOf('.');
+  const stem = dotIdx > 0 ? baseFormatted.slice(0, dotIdx) : baseFormatted;
+  const ext = dotIdx > 0 ? baseFormatted.slice(dotIdx) : `.${MIME_TO_EXT[outputMime] || 'webp'}`;
+  return `${stem}-${Math.round(variantWidth)}w${ext}`;
+}
+
+function escapeHtmlAttr(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Generate ready-to-paste <img srcset="..." sizes="100vw"> HTML snippets for srcset.txt.
+ */
+export function buildSrcsetHtmlSnippets(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return '';
+  return entries
+    .map((entry) => {
+      const variants = (entry.variants || [])
+        .slice()
+        .sort((a, b) => a.width - b.width);
+      if (variants.length === 0) return '';
+      const fallbackSrc = variants[variants.length - 1].zipPath;
+      const srcsetAttr = variants
+        .map((v) => `${v.zipPath} ${Math.round(v.width)}w`)
+        .join(', ');
+      const altText = entry.alt || 'image';
+      return `<img\n  src="${escapeHtmlAttr(fallbackSrc)}"\n  srcset="${escapeHtmlAttr(srcsetAttr)}"\n  sizes="100vw"\n  alt="${escapeHtmlAttr(altText)}"\n/>`;
+    })
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -628,10 +879,47 @@ function createCompareIcon() {
   );
 }
 
-function decodeImageFile(file) {
+function loadSvgImageFromMarkup(svgMarkup) {
+  return new Promise((resolve, reject) => {
+    const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        img,
+        cleanup: () => URL.revokeObjectURL(objectUrl),
+      });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Could not decode SVG graphic'));
+    };
+    img.src = objectUrl;
+  });
+}
+
+async function decodeSvgFile(file) {
+  const svgText = await file.text();
+  const svgMeta = parseSvgMetadata(svgText);
+  return {
+    isSvg: true,
+    svgText,
+    svgMeta,
+    width: svgMeta.width,
+    height: svgMeta.height,
+    cleanup: () => {},
+  };
+}
+
+function decodeImageFile(file, mimeHint = '') {
+  const mime = mimeHint || detectImageMime(file);
+  if (mime === 'image/svg+xml') {
+    return decodeSvgFile(file);
+  }
   if (typeof createImageBitmap === 'function') {
     return createImageBitmap(file, { imageOrientation: 'from-image' })
       .then((bitmap) => ({
+        isSvg: false,
         source: bitmap,
         width: bitmap.width,
         height: bitmap.height,
@@ -650,6 +938,7 @@ function decodeWithImageElement(file) {
     const img = new Image();
     img.onload = () => {
       resolve({
+        isSvg: false,
         source: img,
         width: img.naturalWidth,
         height: img.naturalHeight,
@@ -661,6 +950,25 @@ function decodeWithImageElement(file) {
       reject(new Error('Could not decode image'));
     };
     img.src = objectUrl;
+  });
+}
+
+function detectAvifEncodeSupport() {
+  return new Promise((resolve) => {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1;
+      canvas.height = 1;
+      canvas.toBlob(
+        (blob) => {
+          resolve(Boolean(blob && blob.type === 'image/avif'));
+        },
+        'image/avif',
+        0.8
+      );
+    } catch {
+      resolve(false);
+    }
   });
 }
 
@@ -785,6 +1093,9 @@ function initApp() {
     resizeMode: 'fit',
     padFill: 'white',
     filenamePattern: '{name}',
+    srcsetEnabled: false,
+    srcsetWidths: '480, 960, 1600',
+    avifSupported: false,
     view: 'list',
     processingGen: 0,
     nextId: 1,
@@ -818,6 +1129,7 @@ function initApp() {
   const targetSizeInput = document.getElementById('target-size-kb');
   const sizeHint = document.getElementById('size-hint');
   const presetButtons = Array.from(document.querySelectorAll('.preset-btn[data-kb]'));
+  const formatAvifBtn = document.getElementById('format-avif-btn');
   const formatButtons = Array.from(document.querySelectorAll('.seg-btn[data-format]'));
   const maxWidthInput = document.getElementById('max-width');
   const maxHeightInput = document.getElementById('max-height');
@@ -838,6 +1150,14 @@ function initApp() {
   const tokenButtons = Array.from(document.querySelectorAll('.token-btn[data-token]'));
   const namingPresetButtons = Array.from(document.querySelectorAll('.preset-btn[data-pattern]'));
   const namingPreview = document.getElementById('naming-preview');
+  const srcsetToggleBtn = document.getElementById('srcset-toggle-btn');
+  const srcsetBar = document.getElementById('srcset-bar');
+  const srcsetEnableToggle = document.getElementById('srcset-enable-toggle');
+  const srcsetWidthsInput = document.getElementById('srcset-widths-input');
+  const srcsetPresetButtons = Array.from(
+    document.querySelectorAll('.srcset-preset-btn[data-srcset-preset]')
+  );
+  const srcsetPreview = document.getElementById('srcset-preview');
   const queueList = document.getElementById('queue-list');
   const summaryCount = document.getElementById('summary-count');
   const summarySizes = document.getElementById('summary-sizes');
@@ -970,6 +1290,8 @@ function initApp() {
       queueToolbar.hidden = true;
       if (namingBar) namingBar.hidden = true;
       if (namingToggleBtn) namingToggleBtn.setAttribute('aria-expanded', 'false');
+      if (srcsetBar) srcsetBar.hidden = true;
+      if (srcsetToggleBtn) srcsetToggleBtn.setAttribute('aria-expanded', 'false');
       queueList.hidden = true;
       return;
     }
@@ -1036,7 +1358,11 @@ function initApp() {
     downloadZipBtn.disabled = doneCount === 0 || state.isZipping;
     const zipLabel = downloadZipBtn.querySelector('span');
     if (zipLabel) {
-      zipLabel.textContent = state.isZipping ? 'Creating ZIP...' : 'Download All as ZIP';
+      if (state.isZipping) {
+        zipLabel.textContent = state.srcsetEnabled ? 'Building srcset ZIP...' : 'Creating ZIP...';
+      } else {
+        zipLabel.textContent = state.srcsetEnabled ? 'Download srcset ZIP' : 'Download All as ZIP';
+      }
     }
   }
 
@@ -1094,7 +1420,8 @@ function initApp() {
         parts.push(`${item.srcWidth}×${item.srcHeight}`);
       }
     }
-    const outMime = item.outputMime || resolveOutputMime(item.inputMime, state.format);
+    const outMime =
+      item.outputMime || resolveOutputMime(item.inputMime, state.format, state.avifSupported);
     if (item.inputMime !== outMime) {
       parts.push(`${formatMimeLabel(item.inputMime)} → ${formatMimeLabel(outMime)}`);
     } else {
@@ -1429,7 +1756,7 @@ function initApp() {
     state.lastCompareTrigger = null;
   }
 
-  function drawSourceToCanvas(source, layout, outputMime, padFill = 'white', usePadFill = false) {
+  function drawSourceToCanvas(source, layout, outputMime, padFill = 'white', usePadFill = false, srcRect = null) {
     const canvas = document.createElement('canvas');
     canvas.width = layout.width;
     canvas.height = layout.height;
@@ -1451,12 +1778,16 @@ function initApp() {
     }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
+    const sx = srcRect ? srcRect.sx : layout.sx;
+    const sy = srcRect ? srcRect.sy : layout.sy;
+    const sw = srcRect ? srcRect.sw : layout.sw;
+    const sh = srcRect ? srcRect.sh : layout.sh;
     ctx.drawImage(
       source,
-      layout.sx,
-      layout.sy,
-      layout.sw,
-      layout.sh,
+      sx,
+      sy,
+      sw,
+      sh,
       layout.dx,
       layout.dy,
       layout.dw,
@@ -1465,13 +1796,37 @@ function initApp() {
     return canvas;
   }
 
+  async function renderDecodedToCanvas(decoded, layout, outputMime, padFill = 'white', usePadFill = false) {
+    if (!decoded.isSvg) {
+      return drawSourceToCanvas(decoded.source, layout, outputMime, padFill, usePadFill);
+    }
+    // Scale the vector SVG markup to exact target raster density so curves remain sharp
+    const scaleX = layout.dw / Math.max(1, layout.sw);
+    const scaleY = layout.dh / Math.max(1, layout.sh);
+    const rasterW = Math.max(1, Math.round(decoded.width * scaleX));
+    const rasterH = Math.max(1, Math.round(decoded.height * scaleY));
+    const sizedMarkup = buildSizedSvgMarkup(decoded.svgText, rasterW, rasterH, decoded.svgMeta);
+    const loaded = await loadSvgImageFromMarkup(sizedMarkup);
+    try {
+      const srcRect = {
+        sx: Math.round(layout.sx * scaleX),
+        sy: Math.round(layout.sy * scaleY),
+        sw: Math.max(1, Math.round(layout.sw * scaleX)),
+        sh: Math.max(1, Math.round(layout.sh * scaleY)),
+      };
+      return drawSourceToCanvas(loaded.img, layout, outputMime, padFill, usePadFill, srcRect);
+    } finally {
+      loaded.cleanup();
+    }
+  }
+
   async function processItem(item, generation) {
     const isExactSizeMode = state.mode === 'size' && state.targetKB !== null;
     const targetBytes = isExactSizeMode ? state.targetKB * 1024 : null;
 
     let decoded = null;
     try {
-      decoded = await decodeImageFile(item.file);
+      decoded = await decodeImageFile(item.file, item.inputMime);
       if (generation !== state.processingGen) {
         decoded.cleanup();
         return;
@@ -1482,6 +1837,7 @@ function initApp() {
         item.srcHeight = decoded.height;
       }
 
+      const allowUpscale = Boolean(decoded.isSvg);
       const effectiveMode =
         state.maxWidth !== null && state.maxHeight !== null ? state.resizeMode : 'fit';
       const initialLayout = computeResizeLayout(
@@ -1489,7 +1845,8 @@ function initApp() {
         decoded.height,
         state.maxWidth,
         state.maxHeight,
-        effectiveMode
+        effectiveMode,
+        allowUpscale
       );
       const usePadFill = initialLayout.exactBounds && effectiveMode === 'pad';
 
@@ -1505,12 +1862,17 @@ function initApp() {
       let finalBlob = null;
 
       if (isExactSizeMode) {
-        const desiredMime = resolveOutputMime(item.inputMime, state.format);
+        const desiredMime = resolveOutputMime(item.inputMime, state.format, state.avifSupported);
         const dimensionsUnchanged = !initialLayout.resized && !initialLayout.exactBounds;
         const formatUnchanged = desiredMime === item.inputMime;
 
-        // Already under limit check (keeps original untouched, including PNG already under KB limit)
-        if (item.originalSize <= targetBytes && formatUnchanged && dimensionsUnchanged) {
+        // Already under limit check (keeps original raster untouched, including PNG under limit)
+        if (
+          !decoded.isSvg &&
+          item.originalSize <= targetBytes &&
+          formatUnchanged &&
+          dimensionsUnchanged
+        ) {
           decoded.cleanup();
           decoded = null;
           outputMime = item.inputMime;
@@ -1518,7 +1880,11 @@ function initApp() {
           keptOriginal = true;
           underLimit = true;
         } else {
-          const resolved = resolveExactSizeFormat(item.inputMime, state.format);
+          const resolved = resolveExactSizeFormat(
+            item.inputMime,
+            state.format,
+            state.avifSupported
+          );
           outputMime = resolved.outputMime;
           convertedForSizeLimit = resolved.convertedForSizeLimit && item.inputMime === 'image/png';
 
@@ -1537,15 +1903,20 @@ function initApp() {
               decoded.height,
               currentW,
               currentH,
-              effectiveMode
+              effectiveMode,
+              allowUpscale
             );
-            const canvas = drawSourceToCanvas(
-              decoded.source,
+            const canvas = await renderDecodedToCanvas(
+              decoded,
               stepLayout,
               outputMime,
               state.padFill,
               usePadFill
             );
+            if (generation !== state.processingGen) {
+              decoded.cleanup();
+              return;
+            }
             const searchResult = await searchQualityForTargetSize({
               targetBytes,
               encodeAtQuality: (q) => canvasToBlobAsync(canvas, outputMime, q),
@@ -1584,35 +1955,41 @@ function initApp() {
           decoded = null;
         }
       } else {
-        outputMime = resolveOutputMime(item.inputMime, state.format);
+        outputMime = resolveOutputMime(item.inputMime, state.format, state.avifSupported);
         const qualityRatio = Math.max(0.01, Math.min(1, state.quality / 100));
-        const canvas = drawSourceToCanvas(
-          decoded.source,
+        const canvas = await renderDecodedToCanvas(
+          decoded,
           initialLayout,
           outputMime,
           state.padFill,
           usePadFill
         );
+        const isSvgInput = decoded.isSvg;
         decoded.cleanup();
         decoded = null;
+
+        if (generation !== state.processingGen) {
+          return;
+        }
 
         const encodedBlob = await canvasToBlobAsync(canvas, outputMime, qualityRatio);
         if (generation !== state.processingGen) {
           return;
         }
 
-        const evaluation = initialLayout.exactBounds
-          ? { keepOriginal: false, finalSize: encodedBlob.size }
-          : evaluateCompressionResult({
-              originalSize: item.originalSize,
-              encodedSize: encodedBlob.size,
-              inputMime: item.inputMime,
-              outputMime,
-              srcWidth: item.srcWidth || targetWidth,
-              srcHeight: item.srcHeight || targetHeight,
-              targetWidth,
-              targetHeight,
-            });
+        const evaluation =
+          initialLayout.exactBounds || isSvgInput
+            ? { keepOriginal: false, finalSize: encodedBlob.size }
+            : evaluateCompressionResult({
+                originalSize: item.originalSize,
+                encodedSize: encodedBlob.size,
+                inputMime: item.inputMime,
+                outputMime,
+                srcWidth: item.srcWidth || targetWidth,
+                srcHeight: item.srcHeight || targetHeight,
+                targetWidth,
+                targetHeight,
+              });
 
         finalBlob = evaluation.keepOriginal ? item.file : encodedBlob;
         keptOriginal = evaluation.keepOriginal;
@@ -1656,6 +2033,7 @@ function initApp() {
 
       updateSingleRow(item);
       updateNamingPreview();
+      updateSrcsetPreview();
     } catch (err) {
       if (decoded) decoded.cleanup();
       if (generation !== state.processingGen) return;
@@ -1730,7 +2108,7 @@ function initApp() {
         originalName: file.name,
         relativeDir,
         inputMime: mime,
-        outputMime: resolveOutputMime(mime, state.format),
+        outputMime: resolveOutputMime(mime, state.format, state.avifSupported),
         originalSize: file.size,
         finalSize: 0,
         srcWidth: 0,
@@ -1757,7 +2135,7 @@ function initApp() {
 
     if (skippedCount > 0) {
       showNotice(
-        `Skipped ${skippedCount} unsupported ${skippedCount === 1 ? 'file' : 'files'}. Only JPG, PNG, and WebP images are supported.`,
+        `Skipped ${skippedCount} unsupported ${skippedCount === 1 ? 'file' : 'files'}. Only JPG, PNG, WebP, AVIF, and SVG images are supported.`,
         'warning'
       );
     } else {
@@ -1769,6 +2147,32 @@ function initApp() {
     refreshOutputNames();
     renderQueue();
     processQueue(accepted);
+  }
+
+  async function encodeSrcsetVariant(decoded, item, variantWidth, outMime) {
+    const layout = computeResizeLayout(
+      decoded.width,
+      decoded.height,
+      variantWidth,
+      null,
+      'fit',
+      Boolean(decoded.isSvg)
+    );
+    const canvas = await renderDecodedToCanvas(decoded, layout, outMime, state.padFill, false);
+    if (state.mode === 'size' && state.targetKB !== null) {
+      const targetBytes = state.targetKB * 1024;
+      const searchResult = await searchQualityForTargetSize({
+        targetBytes,
+        encodeAtQuality: (q) => canvasToBlobAsync(canvas, outMime, q),
+        minQuality: 0.05,
+        maxQuality: 1.0,
+        iterations: 8,
+      });
+      return { blob: searchResult.blob, width: layout.width, height: layout.height };
+    }
+    const qualityRatio = Math.max(0.01, Math.min(1, state.quality / 100));
+    const blob = await canvasToBlobAsync(canvas, outMime, qualityRatio);
+    return { blob, width: layout.width, height: layout.height };
   }
 
   async function downloadAllAsZip() {
@@ -1791,11 +2195,75 @@ function initApp() {
       refreshOutputNames();
       const zip = new JSZipCtor();
       const usedNames = new Set();
-      for (const item of readyItems) {
-        const targetPath = buildOutputZipPath(item.outputName || item.originalName, item.relativeDir);
-        const safePath = deduplicateFilename(targetPath, usedNames);
-        zip.file(safePath, item.outputBlob);
+
+      if (state.srcsetEnabled) {
+        const requestedWidths = parseSrcsetWidths(state.srcsetWidths);
+        const snippetEntries = [];
+        const total = state.items.length;
+
+        for (const item of readyItems) {
+          let decoded = null;
+          try {
+            decoded = await decodeImageFile(item.file, item.inputMime);
+            const itemIndex = Math.max(1, state.items.indexOf(item) + 1);
+            const outMime =
+              state.mode === 'size' && state.targetKB !== null
+                ? resolveExactSizeFormat(item.inputMime, state.format, state.avifSupported)
+                    .outputMime
+                : resolveOutputMime(item.inputMime, state.format, state.avifSupported);
+            const widths = selectSrcsetWidthsForItem(
+              requestedWidths,
+              decoded.width,
+              decoded.isSvg
+            );
+            const variants = [];
+
+            for (const targetW of widths) {
+              const encoded = await encodeSrcsetVariant(decoded, item, targetW, outMime);
+              const variantName = buildSrcsetVariantFilename(
+                item.originalName,
+                encoded.width,
+                outMime,
+                item.inputMime,
+                {
+                  pattern: state.filenamePattern,
+                  index: itemIndex,
+                  total,
+                  width: encoded.width,
+                  height: encoded.height,
+                }
+              );
+              const targetPath = buildOutputZipPath(variantName, item.relativeDir);
+              const safePath = deduplicateFilename(targetPath, usedNames);
+              zip.file(safePath, encoded.blob);
+              variants.push({ zipPath: safePath, width: encoded.width });
+            }
+
+            const dotIdx = item.originalName.lastIndexOf('.');
+            const altStem =
+              dotIdx > 0 ? item.originalName.slice(0, dotIdx) : item.originalName;
+            snippetEntries.push({
+              alt: altStem.replace(/[-_]+/g, ' ').trim() || 'image',
+              variants,
+            });
+          } finally {
+            if (decoded) decoded.cleanup();
+          }
+        }
+
+        const safeSnippetName = deduplicateFilename('srcset.txt', usedNames);
+        zip.file(safeSnippetName, buildSrcsetHtmlSnippets(snippetEntries));
+      } else {
+        for (const item of readyItems) {
+          const targetPath = buildOutputZipPath(
+            item.outputName || item.originalName,
+            item.relativeDir
+          );
+          const safePath = deduplicateFilename(targetPath, usedNames);
+          zip.file(safePath, item.outputBlob);
+        }
       }
+
       const zipBlob = await zip.generateAsync({
         type: 'blob',
         compression: 'STORE',
@@ -1816,17 +2284,25 @@ function initApp() {
     if (state.format === 'image/png') {
       qualityHint.textContent = 'Lossless PNG ignores quality (applies to JPEG/WebP)';
       sizeHint.textContent = 'Oversized PNGs auto-convert to WebP to meet KB limit';
+    } else if (state.format === 'image/avif') {
+      qualityHint.textContent = 'Applies quality curve to AVIF encoding';
+      sizeHint.textContent = 'Finds highest AVIF quality under limit; downscales if needed';
     } else if (state.format === 'original') {
-      qualityHint.textContent = 'Applies to JPEG and WebP encoding';
+      qualityHint.textContent = state.avifSupported
+        ? 'Applies to JPEG, WebP, and AVIF encoding'
+        : 'Applies to JPEG and WebP encoding';
       sizeHint.textContent = 'Finds highest quality under limit; oversized PNGs use WebP';
     } else {
-      qualityHint.textContent = 'Applies to JPEG and WebP encoding';
+      qualityHint.textContent = state.avifSupported
+        ? 'Applies to JPEG, WebP, and AVIF encoding'
+        : 'Applies to JPEG and WebP encoding';
       sizeHint.textContent = 'Finds highest quality under limit; downscales if needed';
     }
   }
 
   function computeItemOutputName(item, index, total) {
-    const outMime = item.outputMime || resolveOutputMime(item.inputMime, state.format);
+    const outMime =
+      item.outputMime || resolveOutputMime(item.inputMime, state.format, state.avifSupported);
     return buildOutputFilename(item.originalName, outMime, item.inputMime, item.keptOriginal, {
       pattern: state.filenamePattern,
       index,
@@ -1851,7 +2327,10 @@ function initApp() {
       namingPreview.textContent = `${first.originalName} → ${outName}`;
       return;
     }
-    const sampleOutMime = state.format === 'original' ? 'image/jpeg' : state.format;
+    const sampleOutMime =
+      state.format === 'original'
+        ? 'image/jpeg'
+        : resolveOutputMime('image/jpeg', state.format, state.avifSupported);
     const sampleName = buildOutputFilename('photo.jpg', sampleOutMime, 'image/jpeg', false, {
       pattern: state.filenamePattern,
       index: 1,
@@ -1860,6 +2339,55 @@ function initApp() {
       height: state.maxHeight || 800,
     });
     namingPreview.textContent = `photo.jpg → ${sampleName}`;
+  }
+
+  function syncSrcsetUI() {
+    if (srcsetToggleBtn) {
+      srcsetToggleBtn.dataset.active = String(state.srcsetEnabled);
+    }
+    if (srcsetEnableToggle) {
+      srcsetEnableToggle.checked = state.srcsetEnabled;
+    }
+    const parsedWidths = parseSrcsetWidths(state.srcsetWidths);
+    const normalizedText = formatSrcsetWidthsText(parsedWidths);
+    srcsetPresetButtons.forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.srcsetPreset === normalizedText);
+    });
+    updateSrcsetPreview();
+    updateSummary();
+  }
+
+  function formatSrcsetWidthsText(widths) {
+    return widths.join(', ');
+  }
+
+  function updateSrcsetPreview() {
+    if (!srcsetPreview) return;
+    const requested = parseSrcsetWidths(state.srcsetWidths);
+    const sampleItem = state.items[0] || null;
+    const sampleName = sampleItem ? sampleItem.originalName : 'photo.jpg';
+    const sampleInputMime = sampleItem ? sampleItem.inputMime : 'image/jpeg';
+    const sampleOutMime = sampleItem
+      ? sampleItem.outputMime ||
+        resolveOutputMime(sampleItem.inputMime, state.format, state.avifSupported)
+      : resolveOutputMime('image/jpeg', state.format, state.avifSupported);
+    const sampleSrcWidth = sampleItem && sampleItem.srcWidth ? sampleItem.srcWidth : 1920;
+    const sampleIsSvg = sampleInputMime === 'image/svg+xml';
+    const effectiveWidths = selectSrcsetWidthsForItem(requested, sampleSrcWidth, sampleIsSvg);
+    const variantNames = effectiveWidths.map((w) =>
+      buildSrcsetVariantFilename(sampleName, w, sampleOutMime, sampleInputMime, {
+        pattern: state.filenamePattern,
+        index: 1,
+        total: Math.max(1, state.items.length),
+        width: w,
+        height:
+          sampleItem && sampleItem.srcWidth && sampleItem.srcHeight
+            ? Math.max(1, Math.round((w * sampleItem.srcHeight) / sampleItem.srcWidth))
+            : Math.round(w * 0.67),
+      })
+    );
+    const statePrefix = state.srcsetEnabled ? '' : 'Disabled · ';
+    srcsetPreview.textContent = `${statePrefix}${sampleName} → ${variantNames.join(', ')} + srcset.txt`;
   }
 
   function refreshOutputNames() {
@@ -1875,6 +2403,7 @@ function initApp() {
     });
     syncNamingPresetButtons();
     updateNamingPreview();
+    updateSrcsetPreview();
   }
 
   function syncResizeModeUI() {
@@ -1929,6 +2458,8 @@ function initApp() {
           resizeMode: state.resizeMode,
           padFill: state.padFill,
           filenamePattern: state.filenamePattern,
+          srcsetEnabled: state.srcsetEnabled,
+          srcsetWidths: state.srcsetWidths,
         })
       );
     } catch {
@@ -1981,6 +2512,10 @@ function initApp() {
     if (filenamePatternInput) {
       filenamePatternInput.value = state.filenamePattern || '{name}';
     }
+    if (srcsetWidthsInput) {
+      srcsetWidthsInput.value = state.srcsetWidths || DEFAULT_SETTINGS.srcsetWidths;
+    }
+    syncSrcsetUI();
     refreshOutputNames();
 
     updateQualityHint();
@@ -1998,6 +2533,23 @@ function initApp() {
     Object.assign(state, DEFAULT_SETTINGS);
   }
   applySettingsToUI();
+
+  // Feature-detect native browser Canvas AVIF encoding
+  detectAvifEncodeSupport().then((supported) => {
+    state.avifSupported = supported;
+    if (formatAvifBtn) {
+      formatAvifBtn.hidden = !supported;
+    }
+    if (!supported && state.format === 'image/avif') {
+      state.format = 'original';
+      applySettingsToUI();
+      saveSettings();
+      reprocessAll();
+      return;
+    }
+    updateQualityHint();
+    updateSrcsetPreview();
+  });
 
   function setCompressionMode(nextMode) {
     const resolved = nextMode === 'size' ? 'size' : 'quality';
@@ -2024,7 +2576,10 @@ function initApp() {
       return Boolean(detectImageMime(file));
     });
     if (entries.length === 0 || !hasSupported) {
-      showNotice('No supported JPG, PNG, or WebP images found in selected folder.', 'warning');
+      showNotice(
+        'No supported JPG, PNG, WebP, AVIF, or SVG images found in selected folder.',
+        'warning'
+      );
       showToast('No supported images found in folder');
       return;
     }
@@ -2315,6 +2870,54 @@ function initApp() {
         filenamePatternInput.value = pattern;
       }
       applyFilenamePattern(pattern);
+    });
+  });
+
+  if (srcsetToggleBtn && srcsetBar) {
+    srcsetToggleBtn.addEventListener('click', () => {
+      const willOpen = srcsetBar.hidden;
+      srcsetBar.hidden = !willOpen;
+      srcsetToggleBtn.setAttribute('aria-expanded', String(willOpen));
+      if (willOpen) {
+        syncSrcsetUI();
+        if (srcsetWidthsInput) srcsetWidthsInput.focus();
+      }
+    });
+  }
+
+  if (srcsetEnableToggle) {
+    srcsetEnableToggle.addEventListener('change', () => {
+      state.srcsetEnabled = srcsetEnableToggle.checked;
+      syncSrcsetUI();
+      saveSettings();
+    });
+  }
+
+  if (srcsetWidthsInput) {
+    srcsetWidthsInput.addEventListener('input', () => {
+      state.srcsetWidths = srcsetWidthsInput.value.trim().slice(0, 120) || DEFAULT_SETTINGS.srcsetWidths;
+      syncSrcsetUI();
+      saveSettings();
+    });
+    srcsetWidthsInput.addEventListener('change', () => {
+      const normalized = formatSrcsetWidthsText(parseSrcsetWidths(srcsetWidthsInput.value));
+      srcsetWidthsInput.value = normalized;
+      state.srcsetWidths = normalized;
+      syncSrcsetUI();
+      saveSettings();
+    });
+  }
+
+  srcsetPresetButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const preset = btn.dataset.srcsetPreset || DEFAULT_SETTINGS.srcsetWidths;
+      if (srcsetWidthsInput) {
+        srcsetWidthsInput.value = preset;
+      }
+      state.srcsetWidths = preset;
+      state.srcsetEnabled = true;
+      syncSrcsetUI();
+      saveSettings();
     });
   });
 

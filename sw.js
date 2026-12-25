@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'tinybatch-v5.0.1';
+const CACHE_VERSION = 'tinybatch-v6.0.0';
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
